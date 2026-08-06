@@ -265,6 +265,127 @@ def _fetch_twse_month(stock_no: str, month: date) -> pd.DataFrame:
     return frame.dropna(subset=["Open", "High", "Low", "Close"])
 
 
+
+@st.cache_data(ttl=15, show_spinner=False)
+def fetch_twse_realtime_quote(ticker: str) -> Optional[dict]:
+    """
+    使用臺灣證券交易所 MIS 即時資訊取得上市股票盤中成交價。
+    回傳 None 代表即時來源暫時不可用。
+    """
+    if not (ticker.endswith(".TW") and ticker[:-3].isdigit()):
+        return None
+
+    stock_no = ticker[:-3]
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
+                "Chrome/126.0 Mobile Safari/537.36"
+            ),
+            "Accept": "application/json,text/plain,*/*",
+            "Referer": "https://mis.twse.com.tw/stock/index.jsp",
+        }
+    )
+
+    try:
+        # 先取得 Cookie，再讀取即時行情
+        session.get(
+            "https://mis.twse.com.tw/stock/index.jsp",
+            timeout=12,
+        )
+        response = session.get(
+            "https://mis.twse.com.tw/stock/api/getStockInfo.jsp",
+            params={
+                "ex_ch": f"tse_{stock_no}.tw",
+                "json": "1",
+                "delay": "0",
+                "_": int(datetime.now().timestamp() * 1000),
+            },
+            timeout=12,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        messages = payload.get("msgArray") or []
+        if not messages:
+            return None
+
+        quote = messages[0]
+        latest_price = _to_number(quote.get("z"))
+        reference_price = _to_number(quote.get("y"))
+        open_price = _to_number(quote.get("o"))
+        high_price = _to_number(quote.get("h"))
+        low_price = _to_number(quote.get("l"))
+        total_volume = _to_number(quote.get("v"))
+
+        # 尚未成交時，z 可能為 "-"，此時用參考價但明確標示
+        is_reference_fallback = False
+        if pd.isna(latest_price):
+            latest_price = reference_price
+            is_reference_fallback = True
+
+        if pd.isna(latest_price):
+            return None
+
+        quote_date_raw = str(quote.get("d") or "").strip()
+        quote_time_raw = str(quote.get("t") or "").strip()
+        quote_datetime = None
+
+        if len(quote_date_raw) == 8:
+            try:
+                if quote_time_raw:
+                    quote_datetime = datetime.strptime(
+                        f"{quote_date_raw} {quote_time_raw}",
+                        "%Y%m%d %H:%M:%S",
+                    ).replace(tzinfo=ZoneInfo("Asia/Taipei"))
+                else:
+                    quote_datetime = datetime.strptime(
+                        quote_date_raw,
+                        "%Y%m%d",
+                    ).replace(tzinfo=ZoneInfo("Asia/Taipei"))
+            except ValueError:
+                quote_datetime = None
+
+        change = (
+            latest_price - reference_price
+            if not pd.isna(reference_price)
+            else np.nan
+        )
+        change_pct = (
+            change / reference_price
+            if not pd.isna(reference_price) and reference_price != 0
+            else np.nan
+        )
+
+        return {
+            "name": quote.get("n") or stock_no,
+            "price": float(latest_price),
+            "reference": (
+                float(reference_price)
+                if not pd.isna(reference_price)
+                else np.nan
+            ),
+            "open": float(open_price) if not pd.isna(open_price) else np.nan,
+            "high": float(high_price) if not pd.isna(high_price) else np.nan,
+            "low": float(low_price) if not pd.isna(low_price) else np.nan,
+            "volume": (
+                float(total_volume)
+                if not pd.isna(total_volume)
+                else np.nan
+            ),
+            "change": float(change) if not pd.isna(change) else np.nan,
+            "change_pct": (
+                float(change_pct)
+                if not pd.isna(change_pct)
+                else np.nan
+            ),
+            "quote_datetime": quote_datetime,
+            "is_reference_fallback": is_reference_fallback,
+        }
+    except Exception:
+        return None
+
+
 @st.cache_data(ttl=900, show_spinner=False)
 def download_data(
     ticker: str,
@@ -347,8 +468,17 @@ def download_data(
     data = data.dropna(subset=["Open", "High", "Low", "Close"])
     data = data[~data.index.duplicated(keep="last")].sort_index()
 
+    # 日K模型只使用完整交易日。盤中若官方端點回傳今日暫存值，
+    # 在 14:00 前一律排除，避免把盤中價誤當成收盤價。
+    taipei_now = datetime.now(ZoneInfo("Asia/Taipei"))
+    if (
+        end >= taipei_now.date()
+        and taipei_now.time() < datetime.strptime("14:00", "%H:%M").time()
+    ):
+        data = data[data.index.date < taipei_now.date()]
+
     if data.empty:
-        raise ValueError("指定日期範圍內沒有可用行情。")
+        raise ValueError("指定日期範圍內沒有可用的完整日線行情。")
 
     return data, source_note
 
@@ -828,7 +958,7 @@ with analyze_col:
 
 if refresh:
     st.cache_data.clear()
-    st.success("快取已清除，請再按一次「開始 AI 分析」。")
+    st.success("行情快取已清除，請再按一次「開始 AI 分析」。")
     st.stop()
 
 if not analyze:
@@ -847,8 +977,10 @@ if sell_threshold_pct >= buy_threshold_pct:
 try:
     with st.spinner("正在抓行情、訓練模型、回測戰況……"):
         raw, source_note = download_data(ticker, start_date, end_date)
+        realtime_quote = fetch_twse_realtime_quote(ticker)
 
-        taipei_today = datetime.now(ZoneInfo("Asia/Taipei")).date()
+        taipei_now = datetime.now(ZoneInfo("Asia/Taipei"))
+        taipei_today = taipei_now.date()
         latest_market_date = raw.index[-1].date()
         stale_days = (taipei_today - latest_market_date).days
 
@@ -894,20 +1026,42 @@ latest = data.iloc[-1]
 score, score_notes = technical_score(latest)
 probability = float(latest["ai_probability"])
 
-st.caption(f"資料來源：{source_note}")
+st.caption(
+    f"日K來源：{source_note}｜模型只使用已完成交易日"
+)
 
-if stale_days <= 3:
-    st.success(
-        f"行情已更新至 {latest_market_date}，資料新鮮度正常。"
+if realtime_quote is not None:
+    quote_time = realtime_quote.get("quote_datetime")
+    quote_time_text = (
+        quote_time.strftime("%Y-%m-%d %H:%M:%S")
+        if quote_time is not None
+        else "時間未回傳"
+    )
+    if realtime_quote.get("is_reference_fallback"):
+        st.warning(
+            f"證交所即時來源尚無成交價，暫顯示參考價；更新時間：{quote_time_text}"
+        )
+    else:
+        st.success(
+            f"證交所即時行情已連線；更新時間：{quote_time_text}"
+        )
+else:
+    st.warning(
+        "證交所即時行情暫時無法取得，畫面將顯示最近一個完整交易日收盤價。"
+    )
+
+if stale_days <= 4:
+    st.info(
+        f"AI模型日線截至 {latest_market_date}，未把今天盤中價格混入日K。"
     )
 elif stale_days <= 7:
     st.warning(
-        f"行情最新日期為 {latest_market_date}，可能遇到週末、休市或來源延遲。"
+        f"AI模型最新完整日線為 {latest_market_date}，可能遇到週末、休市或來源延遲。"
     )
 else:
     st.error(
-        f"行情只更新到 {latest_market_date}，已落後 {stale_days} 天。"
-        "此結果不可作為今日交易判斷，請按「更新資料」或稍後重試。"
+        f"AI模型日線只更新到 {latest_market_date}，已落後 {stale_days} 天。"
+        "此機率不可作為今日交易判斷。"
     )
 
 if stale_days > 7:
@@ -933,9 +1087,30 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+display_price = (
+    float(realtime_quote["price"])
+    if realtime_quote is not None
+    else float(latest["Close"])
+)
+display_label = (
+    "證交所即時價"
+    if realtime_quote is not None
+    else "最近完整收盤"
+)
+display_delta = None
+if realtime_quote is not None and not pd.isna(realtime_quote.get("change_pct", np.nan)):
+    display_delta = (
+        f"{realtime_quote['change']:+.2f} "
+        f"({realtime_quote['change_pct']:+.2%})"
+    )
+
 m1, m2 = st.columns(2)
 with m1:
-    st.metric("最新收盤", f"{latest['Close']:.2f}")
+    st.metric(
+        display_label,
+        f"{display_price:.2f}",
+        delta=display_delta,
+    )
 with m2:
     st.metric(
         f"未來 {forward_days} 日達標機率",
@@ -946,7 +1121,35 @@ m3, m4 = st.columns(2)
 with m3:
     st.metric("技術分數", f"{score} / 5")
 with m4:
-    st.metric("資料日期", latest_market_date.strftime("%Y-%m-%d"))
+    st.metric(
+        "AI日線日期",
+        latest_market_date.strftime("%Y-%m-%d"),
+    )
+
+if realtime_quote is not None:
+    q1, q2, q3 = st.columns(3)
+    with q1:
+        reference = realtime_quote.get("reference", np.nan)
+        st.metric(
+            "昨收／參考價",
+            f"{reference:.2f}" if not pd.isna(reference) else "無資料",
+        )
+    with q2:
+        high = realtime_quote.get("high", np.nan)
+        st.metric(
+            "盤中最高",
+            f"{high:.2f}" if not pd.isna(high) else "無資料",
+        )
+    with q3:
+        low = realtime_quote.get("low", np.nan)
+        st.metric(
+            "盤中最低",
+            f"{low:.2f}" if not pd.isna(low) else "無資料",
+        )
+
+st.caption(
+    "AI達標機率以最新完整日K計算；盤中即時價只供觀看，不直接塞進日線模型。"
+)
 
 tabs = st.tabs(["今日判讀", "走勢圖", "策略回測", "交易紀錄"])
 
