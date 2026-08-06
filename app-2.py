@@ -207,7 +207,7 @@ st.markdown(
     """
     <div class="hero">
       <div class="hero-title">📈 主公台股 AI 雷達</div>
-      <div class="hero-sub">精緻三層K線 × 合法漲跌幅 × 個人均價 × 國際雷達｜手機完整版 V10</div>
+      <div class="hero-sub">資料稽核 × 模型驗證 × 精緻K線 × 個人均價｜可信度版 V11</div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -605,6 +605,187 @@ def download_data(
         raise ValueError("指定日期範圍內沒有可用的完整日線行情。")
 
     return data, source_note
+
+
+
+def validate_daily_market_data(
+    raw: pd.DataFrame,
+    realtime_quote: Optional[dict],
+) -> dict:
+    """
+    驗證完整日K是否可信。
+
+    盤中時，最新完整日K收盤價應與證交所即時資料的「昨收／參考價」一致。
+    若不一致，代表日K可能過期、來源混線或抓取異常，直接阻擋AI分析。
+    """
+    issues: list[str] = []
+    warnings: list[str] = []
+
+    required = ["Open", "High", "Low", "Close", "Volume"]
+    missing = [column for column in required if column not in raw.columns]
+    if missing:
+        issues.append(f"缺少欄位：{', '.join(missing)}")
+
+    if raw.empty:
+        issues.append("完整日K為空白。")
+        return {
+            "valid": False,
+            "issues": issues,
+            "warnings": warnings,
+            "last_five": pd.DataFrame(),
+            "ma5": np.nan,
+            "latest_close": np.nan,
+            "reference": np.nan,
+        }
+
+    frame = raw.copy().sort_index()
+    frame = frame[~frame.index.duplicated(keep="last")]
+
+    if len(frame) < 80:
+        issues.append("完整日K不足80筆，無法穩定計算60日線與模型特徵。")
+
+    bad_ohlc = frame[
+        (frame["Low"] > frame["High"])
+        | (frame["Open"] < frame["Low"])
+        | (frame["Open"] > frame["High"])
+        | (frame["Close"] < frame["Low"])
+        | (frame["Close"] > frame["High"])
+        | (frame[["Open", "High", "Low", "Close"]] <= 0).any(axis=1)
+    ]
+    if not bad_ohlc.empty:
+        issues.append(f"發現 {len(bad_ohlc)} 筆OHLC邏輯異常。")
+
+    recent_returns = frame["Close"].pct_change().tail(90).abs()
+    extreme_count = int((recent_returns > 0.35).sum())
+    if extreme_count:
+        issues.append(f"最近90日出現 {extreme_count} 筆單日超過35%的異常跳動。")
+
+    latest_close = float(frame["Close"].iloc[-1])
+    reference = np.nan
+
+    taipei_now = datetime.now(ZoneInfo("Asia/Taipei"))
+    if realtime_quote is not None:
+        reference = realtime_quote.get("reference", np.nan)
+        live_price = realtime_quote.get("price", np.nan)
+
+        # 14:00以前，模型刻意排除今日盤中K棒，因此最新完整收盤應等於昨收。
+        if (
+            taipei_now.weekday() < 5
+            and taipei_now.time() < datetime.strptime("14:00", "%H:%M").time()
+            and not pd.isna(reference)
+        ):
+            tolerance = max(
+                taiwan_tick_size(float(reference)) * 1.5,
+                float(reference) * 0.002,
+            )
+            if abs(latest_close - float(reference)) > tolerance:
+                issues.append(
+                    "完整日K最新收盤與證交所昨收不一致："
+                    f"日K {latest_close:.2f}、證交所昨收 {float(reference):.2f}。"
+                )
+
+        # 14:00以後，如果日K已包含今日，收盤應接近即時最後成交。
+        elif (
+            taipei_now.weekday() < 5
+            and not pd.isna(live_price)
+            and frame.index[-1].date() == taipei_now.date()
+        ):
+            tolerance = max(
+                taiwan_tick_size(float(live_price)) * 1.5,
+                float(live_price) * 0.002,
+            )
+            if abs(latest_close - float(live_price)) > tolerance:
+                issues.append(
+                    "今日完整日K收盤與證交所最後成交不一致："
+                    f"日K {latest_close:.2f}、即時 {float(live_price):.2f}。"
+                )
+    else:
+        warnings.append("無法取得證交所即時資料，無法交叉核對昨收。")
+
+    last_five = frame[["Close"]].tail(5).copy()
+    last_five.index = last_five.index.strftime("%Y-%m-%d")
+    last_five.index.name = "日期"
+    last_five = last_five.rename(columns={"Close": "完整收盤價"})
+    ma5 = float(last_five["完整收盤價"].mean()) if len(last_five) == 5 else np.nan
+
+    return {
+        "valid": len(issues) == 0,
+        "issues": issues,
+        "warnings": warnings,
+        "last_five": last_five,
+        "ma5": ma5,
+        "latest_close": latest_close,
+        "reference": reference,
+    }
+
+
+def evaluate_model_quality(
+    data: pd.DataFrame,
+    threshold: float,
+) -> dict:
+    """
+    使用走勢外推產生的歷史樣本評估模型。
+    RandomForest 的 predict_proba 只稱為「模型分數」，
+    不直接宣稱是真實命中機率。
+    """
+    evaluated = data.dropna(
+        subset=["ai_probability", "target"]
+    ).tail(500).copy()
+
+    if evaluated.empty:
+        return {
+            "grade": "不足",
+            "sample_count": 0,
+            "signal_count": 0,
+            "hit_rate": np.nan,
+            "base_rate": np.nan,
+            "brier": np.nan,
+            "coverage": np.nan,
+        }
+
+    y = evaluated["target"].astype(float)
+    p = evaluated["ai_probability"].astype(float).clip(0, 1)
+    selected = evaluated[p >= threshold]
+
+    sample_count = len(evaluated)
+    signal_count = len(selected)
+    hit_rate = (
+        float(selected["target"].mean())
+        if signal_count > 0
+        else np.nan
+    )
+    base_rate = float(y.mean())
+    brier = float(np.mean((p - y) ** 2))
+    coverage = signal_count / sample_count
+
+    if (
+        sample_count >= 250
+        and signal_count >= 20
+        and not pd.isna(hit_rate)
+        and hit_rate >= max(0.55, base_rate + 0.03)
+        and brier <= 0.24
+    ):
+        grade = "中等"
+    elif (
+        sample_count >= 150
+        and signal_count >= 10
+        and not pd.isna(hit_rate)
+        and hit_rate >= base_rate
+        and brier <= 0.28
+    ):
+        grade = "偏低"
+    else:
+        grade = "低"
+
+    return {
+        "grade": grade,
+        "sample_count": sample_count,
+        "signal_count": signal_count,
+        "hit_rate": hit_rate,
+        "base_rate": base_rate,
+        "brier": brier,
+        "coverage": coverage,
+    }
 
 
 def add_indicators(
@@ -1315,21 +1496,11 @@ def make_price_chart(
         height=790,
         margin=dict(l=6, r=48, t=82, b=58),
         xaxis_rangeslider_visible=False,
-        legend=dict(
-            orientation="h",
-            y=1.055,
-            x=0,
-            xanchor="left",
-            font=dict(size=10),
-            bgcolor="rgba(20,20,24,.74)",
-            bordercolor="rgba(130,130,130,.28)",
-            borderwidth=1,
-            itemwidth=32,
-        ),
+        legend=dict(visible=False),
         dragmode=False,
         hovermode=False,
         clickmode="none",
-        showlegend=True,
+        showlegend=False,
         bargap=0.20,
         paper_bgcolor="rgba(0,0,0,0)",
         plot_bgcolor="rgba(0,0,0,0)",
@@ -2544,6 +2715,14 @@ try:
     with st.spinner("正在抓取最新行情、訓練模型與回測……"):
         raw, source_note = download_data(ticker, start_date, end_date)
         realtime_quote = fetch_twse_realtime_quote(ticker)
+        data_audit = validate_daily_market_data(raw, realtime_quote)
+
+        if not data_audit["valid"]:
+            issue_text = "；".join(data_audit["issues"])
+            raise ValueError(
+                "資料稽核未通過，已停止AI分析。"
+                + issue_text
+            )
 
         taipei_now = datetime.now(ZoneInfo("Asia/Taipei"))
         taipei_today = taipei_now.date()
@@ -2563,6 +2742,11 @@ try:
             forward_days=forward_days,
         )
         data.iloc[-1, data.columns.get_loc("ai_probability")] = latest_probability
+
+        model_quality = evaluate_model_quality(
+            data,
+            threshold=buy_threshold_pct / 100,
+        )
 
         data = add_signals(
             data,
@@ -2607,6 +2791,22 @@ st.caption(
     f"日K來源：{source_note}｜模型只使用已完成交易日"
 )
 
+with st.expander("🔍 資料稽核與最近5日收盤", expanded=True):
+    st.success("資料交叉核對通過，才允許AI繼續分析。")
+    st.dataframe(
+        data_audit["last_five"],
+        use_container_width=True,
+    )
+    close_values = data_audit["last_five"]["完整收盤價"].tolist()
+    if len(close_values) == 5:
+        formula = "＋".join(f"{value:.2f}" for value in close_values)
+        st.markdown(
+            f"**5日線驗算：**（{formula}）÷ 5 ＝ "
+            f"**{data_audit['ma5']:.2f}**"
+        )
+    for warning in data_audit["warnings"]:
+        st.warning(warning)
+
 if realtime_quote is not None:
     quote_time = realtime_quote.get("quote_datetime")
     quote_time_text = (
@@ -2638,15 +2838,21 @@ elif stale_days <= 7:
 else:
     st.error(
         f"AI模型日線只更新到 {latest_market_date}，已落後 {stale_days} 天。"
-        "此機率不可作為今日交易判斷。"
+        "此模型分數不可作為今日交易判斷。"
     )
 
 if stale_days > 7:
     signal_title = "⛔ 資料過期，暫停判讀"
-    signal_note = "最新行情落後太多，AI 機率無效，請勿依此進場。"
+    signal_note = "最新行情落後太多，AI模型分數無效，請勿依此進場。"
+elif model_quality["grade"] in {"低", "不足"}:
+    signal_title = "⚠️ 模型驗證不足，只看技術面"
+    signal_note = (
+        "歷史外推驗證未達標，模型分數不應當成命中率；"
+        "本次只保留技術與價位參考。"
+    )
 elif probability >= buy_threshold_pct / 100 and score >= 4:
     signal_title = "🟢 偏多，等待合適進場點"
-    signal_note = "AI 機率與技術面同時偏強，但仍應分批並設定停損。"
+    signal_note = "AI模型分數與技術面同時偏強，但仍應分批並設定停損。"
 elif probability <= sell_threshold_pct / 100 or score <= 1:
     signal_title = "🔴 偏弱，先防守"
     signal_note = "動能或趨勢不足，不宜只因跌深就硬接。"
@@ -2690,7 +2896,7 @@ with m1:
     )
 with m2:
     st.metric(
-        f"未來 {forward_days} 日達標機率",
+        f"未來 {forward_days} 日模型分數",
         f"{probability:.1%}",
     )
 
@@ -2725,7 +2931,7 @@ if realtime_quote is not None:
         )
 
 st.caption(
-    "AI達標機率以最新完整日K計算；盤中即時價只供觀看，不直接塞進日線模型。"
+    "AI模型分數以最新完整日K計算；盤中即時價只供觀看，不直接塞進日線模型。"
 )
 
 if average_cost > 0:
@@ -2886,7 +3092,7 @@ with tabs[0]:
     st.markdown("#### AI與技術面合併判斷")
     a1, a2, a3 = st.columns(3)
     with a1:
-        st.metric("AI達標機率", f"{probability:.1%}")
+        st.metric("AI模型分數", f"{probability:.1%}")
     with a2:
         st.metric("技術分數", f"{score} / 5")
     with a3:
@@ -2906,13 +3112,47 @@ with tabs[0]:
         }
     ).sort_values("重要度", ascending=False).head(8)
 
+    st.markdown("#### 模型歷史外推驗證")
+    v1, v2 = st.columns(2)
+    with v1:
+        st.metric(
+            "模型可信度",
+            model_quality["grade"],
+        )
+        st.metric(
+            "驗證樣本",
+            str(model_quality["sample_count"]),
+        )
+    with v2:
+        st.metric(
+            "同門檻歷史達標率",
+            (
+                f"{model_quality['hit_rate']:.1%}"
+                if not pd.isna(model_quality["hit_rate"])
+                else "樣本不足"
+            ),
+        )
+        st.metric(
+            "市場自然達標率",
+            (
+                f"{model_quality['base_rate']:.1%}"
+                if not pd.isna(model_quality["base_rate"])
+                else "無資料"
+            ),
+        )
+
+    st.caption(
+        "模型分數不是保證命中率。真正要看的是歷史外推時，"
+        "同樣門檻實際達標多少次，以及是否優於市場自然達標率。"
+    )
+
     st.markdown("#### 模型最在意的8個訊號")
     render_feature_importance_bars(importance)
     st.caption("此圖已鎖定為靜態，滑動畫面不會改變或縮放。")
 
     st.caption(
         "今日技術頁保留原本的KD、MACD、布林、RSI、均線、量能、"
-        "AI機率與模型特徵；明日點位與國際資訊只是新增，不會取代原分析。"
+        "AI模型分數與模型特徵；明日點位與國際資訊只是新增，不會取代原分析。"
     )
 
 with tabs[1]:
@@ -2953,6 +3193,13 @@ with tabs[1]:
         )
 
     st.subheader("🎯 明日個股進場計畫")
+
+    if model_quality["grade"] in {"低", "不足"}:
+        st.error(
+            "模型歷史驗證不足：以下價位只能視為技術區間，"
+            "不可把AI模型分數當作進場勝率。"
+        )
+
     st.markdown(
         f"**作戰結論：{entry_plan['action']}**  \n"
         f"{entry_plan['strategy']}"
@@ -3158,6 +3405,11 @@ with tabs[3]:
             f"{chart_volume:,.0f}" if not pd.isna(chart_volume) else "無資料",
         )
 
+    st.caption(
+        "圖例：🔴紅K上漲｜🟢綠K下跌｜白色5日線｜黃色20日線｜"
+        "紫色60日線｜青色布林通道｜藍色BIAS(5)｜綠色BIAS(10)"
+    )
+
     st.plotly_chart(
         make_price_chart(
             data,
@@ -3234,6 +3486,6 @@ with tabs[5]:
 
 st.divider()
 st.warning(
-    "明日大盤與進場價位是機率和情境推估，仍可能被突發新聞、跳空與主力交易改寫。"
+    "明日大盤與進場價位是模型分數和情境推估，仍可能被突發新聞、跳空與主力交易改寫。"
     "請把它當作戰地圖，不要當保證書。"
 )
