@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import requests
 import streamlit as st
 import yfinance as yf
@@ -98,6 +99,48 @@ st.markdown(
         border-radius: 14px;
     }
 
+    /* 手機分頁：大字、粗體、清楚底色，可左右滑動 */
+    div[data-baseweb="tab-list"] {
+        gap: .45rem !important;
+        overflow-x: auto !important;
+        overflow-y: hidden !important;
+        scrollbar-width: none !important;
+        padding: .38rem .08rem .7rem .08rem !important;
+        border-bottom: 1px solid rgba(128,128,128,.22);
+        scroll-snap-type: x proximity;
+    }
+    div[data-baseweb="tab-list"]::-webkit-scrollbar {
+        display: none !important;
+    }
+    button[data-baseweb="tab"],
+    button[role="tab"] {
+        flex: 0 0 auto !important;
+        min-width: 112px !important;
+        min-height: 50px !important;
+        padding: 0 14px !important;
+        border-radius: 14px !important;
+        border: 1px solid rgba(128,128,128,.22) !important;
+        background: rgba(127,127,127,.065) !important;
+        scroll-snap-align: start;
+    }
+    button[data-baseweb="tab"] p,
+    button[role="tab"] p {
+        font-size: 1rem !important;
+        font-weight: 850 !important;
+        letter-spacing: .01em !important;
+        white-space: nowrap !important;
+    }
+    button[data-baseweb="tab"][aria-selected="true"],
+    button[role="tab"][aria-selected="true"] {
+        background: rgba(255,75,75,.13) !important;
+        border-color: rgba(255,75,75,.58) !important;
+        box-shadow: inset 0 -3px 0 rgba(255,75,75,.95);
+    }
+    button[data-baseweb="tab"][aria-selected="true"] p,
+    button[role="tab"][aria-selected="true"] p {
+        color: rgb(255,92,100) !important;
+    }
+
     /* 手機圖表全面防誤觸：觸碰只負責上下捲動頁面 */
     div[data-testid="stPlotlyChart"],
     div[data-testid="stPlotlyChart"] *,
@@ -164,7 +207,7 @@ st.markdown(
     """
     <div class="hero">
       <div class="hero-title">📈 主公台股 AI 雷達</div>
-      <div class="hero-sub">完整技術分析 × 明日點位 × 個人均價 × 國際雷達｜手機完整版 V8</div>
+      <div class="hero-sub">精緻三層K線 × 合法漲跌幅 × 個人均價 × 國際雷達｜手機完整版 V10</div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -918,105 +961,381 @@ def make_price_chart(
     data: pd.DataFrame,
     ticker: str,
     chart_days: int = 90,
+    realtime_quote: Optional[dict] = None,
 ) -> go.Figure:
-    """手機易讀版K線：縮短顯示期間、移除週末空白並鎖定觸控。"""
-    available_days = max(20, min(int(chart_days), len(data)))
-    view = data.tail(available_days).copy()
-    fig = go.Figure()
+    """
+    手機精緻三層走勢圖：
+    1. K線＋5/20/60日均線＋布林通道
+    2. 成交量
+    3. BIAS(5)、BIAS(10)
 
+    今日盤中K棒只供顯示，不會回寫AI資料。
+    """
+    available_days = max(20, min(int(chart_days), len(data)))
+    display = data.tail(available_days).copy()
+
+    # 只在圖表中追加今日盤中K棒，不污染模型資料。
+    if realtime_quote is not None:
+        quote_price = realtime_quote.get("price", np.nan)
+        quote_open = realtime_quote.get("open", np.nan)
+        quote_high = realtime_quote.get("high", np.nan)
+        quote_low = realtime_quote.get("low", np.nan)
+        quote_volume = realtime_quote.get("volume", np.nan)
+
+        if not pd.isna(quote_price):
+            today_index = pd.Timestamp(
+                datetime.now(ZoneInfo("Asia/Taipei")).date()
+            )
+            if today_index not in display.index:
+                fallback_open = (
+                    float(quote_open)
+                    if not pd.isna(quote_open)
+                    else float(display["Close"].iloc[-1])
+                )
+                fallback_high = (
+                    float(quote_high)
+                    if not pd.isna(quote_high)
+                    else max(fallback_open, float(quote_price))
+                )
+                fallback_low = (
+                    float(quote_low)
+                    if not pd.isna(quote_low)
+                    else min(fallback_open, float(quote_price))
+                )
+                fallback_volume = (
+                    float(quote_volume)
+                    if not pd.isna(quote_volume)
+                    else 0.0
+                )
+
+                intraday_row = pd.DataFrame(
+                    {
+                        "Open": [fallback_open],
+                        "High": [fallback_high],
+                        "Low": [fallback_low],
+                        "Close": [float(quote_price)],
+                        "Volume": [fallback_volume],
+                    },
+                    index=[today_index],
+                )
+                display = pd.concat(
+                    [display[["Open", "High", "Low", "Close", "Volume"]],
+                     intraday_row]
+                )
+            else:
+                display.loc[today_index, "Close"] = float(quote_price)
+
+    # 顯示層重新計算，不影響AI模型。
+    display = display.sort_index()
+    display["ma_5_display"] = display["Close"].rolling(5).mean()
+    display["ma_20_display"] = display["Close"].rolling(20).mean()
+    display["ma_60_display"] = display["Close"].rolling(60).mean()
+
+    bb_std = display["Close"].rolling(20).std(ddof=0)
+    display["bb_mid_display"] = display["ma_20_display"]
+    display["bb_upper_display"] = display["bb_mid_display"] + 2 * bb_std
+    display["bb_lower_display"] = display["bb_mid_display"] - 2 * bb_std
+
+    display["bias_5"] = (
+        display["Close"] / display["ma_5_display"] - 1
+    ) * 100
+    display["bias_10"] = (
+        display["Close"] / display["Close"].rolling(10).mean() - 1
+    ) * 100
+
+    up_mask = display["Close"] >= display["Open"]
+    volume_colors = np.where(
+        up_mask,
+        "rgba(255,70,78,.82)",
+        "rgba(44,190,120,.82)",
+    )
+
+    fig = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.025,
+        row_heights=[0.66, 0.19, 0.15],
+        specs=[
+            [{"type": "candlestick"}],
+            [{"type": "bar"}],
+            [{"type": "scatter"}],
+        ],
+    )
+
+    # 台股慣例：紅漲、綠跌。
     fig.add_trace(
         go.Candlestick(
-            x=view.index,
-            open=view["Open"],
-            high=view["High"],
-            low=view["Low"],
-            close=view["Close"],
+            x=display.index,
+            open=display["Open"],
+            high=display["High"],
+            low=display["Low"],
+            close=display["Close"],
             name="K線",
-            increasing_line_width=1.25,
-            decreasing_line_width=1.25,
-        )
+            increasing=dict(
+                line=dict(color="#ff464e", width=1.35),
+                fillcolor="#ff464e",
+            ),
+            decreasing=dict(
+                line=dict(color="#2cbe78", width=1.35),
+                fillcolor="#2cbe78",
+            ),
+            whiskerwidth=0.55,
+            hoverinfo="skip",
+        ),
+        row=1,
+        col=1,
     )
 
     fig.add_trace(
         go.Scatter(
-            x=view.index,
-            y=view["sma_20"],
+            x=display.index,
+            y=display["ma_5_display"],
+            name="5日線",
+            mode="lines",
+            line=dict(color="#f5f5f5", width=1.35),
+            hoverinfo="skip",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=display.index,
+            y=display["ma_20_display"],
             name="20日線",
             mode="lines",
-            line=dict(width=1.8),
-        )
+            line=dict(color="#ffd84a", width=1.55),
+            hoverinfo="skip",
+        ),
+        row=1,
+        col=1,
     )
     fig.add_trace(
         go.Scatter(
-            x=view.index,
-            y=view["sma_60"],
+            x=display.index,
+            y=display["ma_60_display"],
             name="60日線",
             mode="lines",
-            line=dict(width=1.8),
-        )
+            line=dict(color="#d998ff", width=1.55),
+            hoverinfo="skip",
+        ),
+        row=1,
+        col=1,
     )
 
-    # 上軌先畫，下軌再填色到上軌，減少兩條虛線造成的視覺擁擠。
+    # 布林通道
     fig.add_trace(
         go.Scatter(
-            x=view.index,
-            y=view["bb_upper"],
-            name="布林通道",
+            x=display.index,
+            y=display["bb_upper_display"],
+            name="布林上軌",
             mode="lines",
-            line=dict(width=0.8, dash="dot"),
+            line=dict(color="#42d7e7", width=1.05),
             hoverinfo="skip",
-        )
+        ),
+        row=1,
+        col=1,
     )
     fig.add_trace(
         go.Scatter(
-            x=view.index,
-            y=view["bb_lower"],
+            x=display.index,
+            y=display["bb_lower_display"],
             name="布林下軌",
             mode="lines",
-            line=dict(width=0.8, dash="dot"),
+            line=dict(color="#42d7e7", width=1.05),
             fill="tonexty",
-            fillcolor="rgba(128,128,128,0.08)",
-            showlegend=False,
+            fillcolor="rgba(66,215,231,.055)",
             hoverinfo="skip",
-        )
+        ),
+        row=1,
+        col=1,
     )
 
-    price_min = float(view["Low"].min())
-    price_max = float(view["High"].max())
-    padding = max((price_max - price_min) * 0.08, price_max * 0.01)
+    # 成交量
+    fig.add_trace(
+        go.Bar(
+            x=display.index,
+            y=display["Volume"],
+            name="成交量",
+            marker_color=volume_colors,
+            hoverinfo="skip",
+        ),
+        row=2,
+        col=1,
+    )
 
-    fig.update_traces(hoverinfo="skip")
+    # BIAS
+    fig.add_trace(
+        go.Scatter(
+            x=display.index,
+            y=display["bias_5"],
+            name="BIAS(5)",
+            mode="lines",
+            line=dict(color="#5b8dff", width=1.55),
+            hoverinfo="skip",
+        ),
+        row=3,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=display.index,
+            y=display["bias_10"],
+            name="BIAS(10)",
+            mode="lines",
+            line=dict(color="#72d6b1", width=1.55),
+            hoverinfo="skip",
+        ),
+        row=3,
+        col=1,
+    )
+    fig.add_hline(
+        y=0,
+        line_width=1,
+        line_color="rgba(170,170,170,.45)",
+        row=3,
+        col=1,
+    )
+
+    # 區間最高、最低標記
+    high_index = display["High"].idxmax()
+    low_index = display["Low"].idxmin()
+    high_value = float(display.loc[high_index, "High"])
+    low_value = float(display.loc[low_index, "Low"])
+
+    fig.add_annotation(
+        x=high_index,
+        y=high_value,
+        text=f"高 {high_value:.2f}",
+        showarrow=True,
+        arrowhead=2,
+        arrowcolor="#ff6b70",
+        font=dict(color="#ff8a8f", size=11),
+        bgcolor="rgba(20,20,24,.80)",
+        bordercolor="rgba(255,107,112,.45)",
+        row=1,
+        col=1,
+    )
+    fig.add_annotation(
+        x=low_index,
+        y=low_value,
+        text=f"低 {low_value:.2f}",
+        showarrow=True,
+        arrowhead=2,
+        arrowcolor="#45d38b",
+        font=dict(color="#65e3a2", size=11),
+        bgcolor="rgba(20,20,24,.80)",
+        bordercolor="rgba(69,211,139,.45)",
+        row=1,
+        col=1,
+    )
+
+    latest_price = float(display["Close"].iloc[-1])
+    fig.add_hline(
+        y=latest_price,
+        line_width=1,
+        line_dash="dot",
+        line_color="rgba(255,255,255,.42)",
+        row=1,
+        col=1,
+    )
+    fig.add_annotation(
+        x=display.index[-1],
+        y=latest_price,
+        text=f" 現 {latest_price:.2f}",
+        showarrow=False,
+        xanchor="left",
+        font=dict(color="#ffffff", size=11),
+        bgcolor="rgba(255,70,78,.72)",
+        row=1,
+        col=1,
+    )
+
+    price_min = float(display["Low"].min())
+    price_max = float(display["High"].max())
+    padding = max(
+        (price_max - price_min) * 0.075,
+        price_max * 0.008,
+    )
+
+    range_breaks = [dict(bounds=["sat", "mon"])]
+
+    fig.update_xaxes(
+        rangebreaks=range_breaks,
+        fixedrange=True,
+        showspikes=False,
+        showgrid=False,
+    )
+    fig.update_xaxes(
+        tickformat="%m/%d",
+        tickfont=dict(size=10),
+        row=3,
+        col=1,
+    )
+
+    fig.update_yaxes(
+        fixedrange=True,
+        showspikes=False,
+        gridcolor="rgba(160,160,160,.22)",
+        zeroline=False,
+        tickfont=dict(size=10),
+        side="right",
+    )
+    fig.update_yaxes(
+        range=[price_min - padding, price_max + padding],
+        tickformat=".2f",
+        title_text="價格",
+        row=1,
+        col=1,
+    )
+    fig.update_yaxes(
+        title_text="量",
+        tickformat=".3s",
+        row=2,
+        col=1,
+    )
+    fig.update_yaxes(
+        title_text="乖離%",
+        ticksuffix="%",
+        row=3,
+        col=1,
+    )
+
     fig.update_layout(
-        title=f"{ticker}｜近 {available_days} 個交易日",
-        height=560,
-        margin=dict(l=8, r=8, t=62, b=74),
+        title=dict(
+            text=(
+                f"<b>{ticker}</b>｜近 {len(display)} 個交易日"
+                "<br><sup>K線・均線・布林・成交量・BIAS</sup>"
+            ),
+            x=0.02,
+            xanchor="left",
+            font=dict(size=17),
+        ),
+        height=790,
+        margin=dict(l=6, r=48, t=82, b=58),
         xaxis_rangeslider_visible=False,
         legend=dict(
             orientation="h",
-            y=-0.16,
+            y=1.055,
             x=0,
+            xanchor="left",
             font=dict(size=10),
-            bgcolor="rgba(0,0,0,0)",
+            bgcolor="rgba(20,20,24,.74)",
+            bordercolor="rgba(130,130,130,.28)",
+            borderwidth=1,
+            itemwidth=32,
         ),
         dragmode=False,
         hovermode=False,
         clickmode="none",
-        bargap=0.05,
-        xaxis=dict(
-            fixedrange=True,
-            showspikes=False,
-            tickformat="%m/%d",
-            rangebreaks=[
-                dict(bounds=["sat", "mon"]),
-            ],
-        ),
-        yaxis=dict(
-            fixedrange=True,
-            showspikes=False,
-            range=[price_min - padding, price_max + padding],
-            tickformat=".2f",
-        ),
+        showlegend=True,
+        bargap=0.20,
+        paper_bgcolor="rgba(0,0,0,0)",
+        plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(color="#d7dbe5"),
     )
+
     return fig
 
 
@@ -1750,13 +2069,14 @@ def build_market_forecast(
 
 
 def taiwan_tick_size(price: float) -> float:
-    if price < 10:
+    """臺灣上市普通股票價格升降單位。"""
+    if price < 5:
         return 0.01
     if price < 50:
         return 0.05
     if price < 100:
         return 0.10
-    if price < 500:
+    if price < 150:
         return 0.50
     if price < 1000:
         return 1.00
@@ -1780,6 +2100,32 @@ def round_to_tick(
     return round(float(rounded), 2)
 
 
+def estimate_limit_up(reference_price: float) -> float:
+    """
+    估算漲停價：
+    參考價乘110%，再向下取至不超過10%的合法升降單位。
+    """
+    raw = reference_price * 1.10
+    return round_to_tick(raw, "down")
+
+
+def estimate_limit_down(reference_price: float) -> float:
+    """
+    估算跌停價：
+    參考價乘90%，再向上取至不超過10%的合法升降單位。
+    """
+    raw = reference_price * 0.90
+    return round_to_tick(raw, "up")
+
+
+def clamp_price(
+    price: float,
+    lower: float,
+    upper: float,
+) -> float:
+    return min(max(float(price), float(lower)), float(upper))
+
+
 def build_tomorrow_entry_plan(
     stock_data: pd.DataFrame,
     realtime_quote: Optional[dict],
@@ -1787,12 +2133,34 @@ def build_tomorrow_entry_plan(
     technical_points: int,
     market_forecast: dict,
 ) -> dict:
+    """
+    建立明日計畫。
+
+    重點：
+    1. 明日價位全部限制在估算的漲跌停區間內。
+    2. 近期高點若超過明日漲停，改列為「多日壓力」，不再冒充明日突破價。
+    3. 盤中版以目前價估算；收盤後再分析可得到較準確的明日上下限。
+    """
     latest = stock_data.iloc[-1]
     current = (
         float(realtime_quote["price"])
         if realtime_quote is not None
         else float(latest["Close"])
     )
+
+    taipei_now = datetime.now(ZoneInfo("Asia/Taipei"))
+    is_intraday_estimate = (
+        taipei_now.weekday() < 5
+        and datetime.strptime("09:00", "%H:%M").time()
+        <= taipei_now.time()
+        < datetime.strptime("13:30", "%H:%M").time()
+    )
+
+    # 明日開盤競價基準要等今天收盤才確定。
+    # 盤中先以目前成交價估算，收盤後則以最後成交價估算。
+    limit_reference = current
+    tomorrow_upper = estimate_limit_up(limit_reference)
+    tomorrow_lower = estimate_limit_down(limit_reference)
 
     atr = float(latest.get("atr_14", np.nan))
     if pd.isna(atr) or atr <= 0:
@@ -1807,8 +2175,11 @@ def build_tomorrow_entry_plan(
 
     sma20 = float(latest.get("sma_20", np.nan))
     bb_mid = float(latest.get("bb_mid", np.nan))
-    recent_support = float(stock_data["Low"].tail(12).quantile(0.25))
+    recent_support = float(
+        stock_data["Low"].tail(12).quantile(0.25)
+    )
     recent_high = float(stock_data["High"].tail(12).max())
+
     intraday_high = (
         float(realtime_quote.get("high", np.nan))
         if realtime_quote is not None
@@ -1821,52 +2192,137 @@ def build_tomorrow_entry_plan(
         current - 0.50 * atr,
     ]
     for value in [sma20, bb_mid]:
-        if not pd.isna(value) and value < current * 1.01:
+        if (
+            not pd.isna(value)
+            and tomorrow_lower <= value < current * 1.01
+        ):
             support_candidates.append(value)
 
-    support_center = max(
+    valid_supports = [
         value
         for value in support_candidates
-        if value > 0 and value < current * 1.01
+        if tomorrow_lower <= value <= tomorrow_upper
+    ]
+
+    support_center = (
+        max(valid_supports)
+        if valid_supports
+        else current - 0.45 * atr
     )
-    support_center = min(support_center, current - 0.10 * atr)
+    support_center = min(
+        support_center,
+        current - 0.10 * atr,
+    )
+    support_center = clamp_price(
+        support_center,
+        tomorrow_lower,
+        tomorrow_upper,
+    )
 
     pullback_low = round_to_tick(
-        support_center - 0.18 * atr,
+        clamp_price(
+            support_center - 0.18 * atr,
+            tomorrow_lower,
+            tomorrow_upper,
+        ),
         "down",
     )
     pullback_high = round_to_tick(
-        support_center + 0.12 * atr,
+        clamp_price(
+            support_center + 0.12 * atr,
+            tomorrow_lower,
+            tomorrow_upper,
+        ),
         "up",
     )
 
     if pullback_high >= current:
         pullback_high = round_to_tick(
-            current - taiwan_tick_size(current),
+            max(
+                tomorrow_lower,
+                current - taiwan_tick_size(current),
+            ),
             "down",
         )
 
-    breakout_candidates = [recent_high, pivot_r1]
-    if not pd.isna(intraday_high):
-        breakout_candidates.append(intraday_high)
+    if pullback_low > pullback_high:
+        pullback_low = pullback_high
 
+    # 明日突破價只使用「明日可達」的近端壓力，
+    # 不再把12日最高價直接塞進明日計畫。
+    breakout_candidates = [
+        current + 0.30 * atr,
+        pivot_r1,
+    ]
+    if not pd.isna(intraday_high):
+        breakout_candidates.append(
+            intraday_high + taiwan_tick_size(intraday_high)
+        )
+
+    raw_breakout = max(breakout_candidates)
     breakout = round_to_tick(
-        max(breakout_candidates) + taiwan_tick_size(current),
+        clamp_price(
+            raw_breakout,
+            current + taiwan_tick_size(current),
+            tomorrow_upper,
+        ),
         "up",
     )
+    breakout = min(breakout, tomorrow_upper)
+
+    raw_stop = min(
+        pullback_low - 0.55 * atr,
+        float(stock_data["Low"].tail(5).min()) - 0.10 * atr,
+    )
     stop = round_to_tick(
-        min(
-            pullback_low - 0.55 * atr,
-            float(stock_data["Low"].tail(5).min()) - 0.10 * atr,
+        clamp_price(
+            raw_stop,
+            tomorrow_lower,
+            tomorrow_upper,
+        ),
+        "up",
+    )
+
+    entry_mid = (pullback_low + pullback_high) / 2
+
+    raw_target1 = entry_mid + 1.00 * atr
+    target1 = round_to_tick(
+        clamp_price(
+            raw_target1,
+            tomorrow_lower,
+            tomorrow_upper,
         ),
         "down",
     )
 
-    entry_mid = (pullback_low + pullback_high) / 2
-    target1 = round_to_tick(entry_mid + 1.00 * atr, "up")
-    target2 = round_to_tick(entry_mid + 1.80 * atr, "up")
+    raw_target2 = entry_mid + 1.80 * atr
+    target2_is_multiday = raw_target2 > tomorrow_upper
 
-    risk = max(entry_mid - stop, taiwan_tick_size(current))
+    if target2_is_multiday:
+        target2 = round_to_tick(raw_target2, "up")
+        target2_label = "多日第二目標"
+    else:
+        target2 = round_to_tick(
+            clamp_price(
+                raw_target2,
+                tomorrow_lower,
+                tomorrow_upper,
+            ),
+            "down",
+        )
+        target2_label = "明日第二目標"
+
+    # 若近期高點高於明日上限，明確列為多日壓力位。
+    multi_day_resistance = (
+        round_to_tick(recent_high, "nearest")
+        if recent_high > tomorrow_upper
+        else np.nan
+    )
+
+    risk = max(
+        entry_mid - stop,
+        taiwan_tick_size(current),
+    )
     reward = max(target1 - entry_mid, 0)
     reward_risk = reward / risk
 
@@ -1874,10 +2330,16 @@ def build_tomorrow_entry_plan(
 
     if market_probability < 0.42:
         action = "大盤偏空，優先觀望"
-        strategy = "不追突破；只有跌到承接區且止跌，才考慮極小部位。"
+        strategy = (
+            "不追突破；只有跌到承接區並出現止跌，"
+            "才考慮極小部位。"
+        )
     elif stock_probability >= 0.65 and technical_points >= 4:
         action = "個股與大盤共振偏多"
-        strategy = "可分兩批：承接區一批，突破價站穩再一批。"
+        strategy = (
+            "可分兩批：承接區一批，"
+            "明日突破價站穩再一批。"
+        )
     elif stock_probability >= 0.55 and market_probability >= 0.50:
         action = "條件尚可，只做拉回"
         strategy = "不追高，等承接區出現止跌訊號再評估。"
@@ -1887,12 +2349,19 @@ def build_tomorrow_entry_plan(
 
     return {
         "current": current,
+        "limit_reference": limit_reference,
+        "tomorrow_upper": tomorrow_upper,
+        "tomorrow_lower": tomorrow_lower,
+        "is_intraday_estimate": is_intraday_estimate,
         "pullback_low": pullback_low,
         "pullback_high": pullback_high,
         "breakout": breakout,
         "stop": stop,
         "target1": target1,
         "target2": target2,
+        "target2_label": target2_label,
+        "target2_is_multiday": target2_is_multiday,
+        "multi_day_resistance": multi_day_resistance,
         "reward_risk": reward_risk,
         "action": action,
         "strategy": strategy,
@@ -2304,12 +2773,12 @@ entry_plan = build_tomorrow_entry_plan(
 
 tabs = st.tabs(
     [
-        "今日技術",
-        "明日作戰",
-        "國際雷達",
-        "走勢圖",
-        "策略回測",
-        "交易紀錄",
+        "📊 今日技術",
+        "🎯 明日作戰",
+        "🌍 國際雷達",
+        "📈 精緻走勢",
+        "🧪 策略回測",
+        "🧾 模擬交易",
     ]
 )
 
@@ -2489,43 +2958,87 @@ with tabs[1]:
         f"{entry_plan['strategy']}"
     )
 
-    plan_table = pd.DataFrame(
-        [
+    if entry_plan["is_intraday_estimate"]:
+        st.warning(
+            f"目前仍在盤中，明日漲跌停要等今日收盤才會確定。"
+            f"現在先用 {entry_plan['limit_reference']:.2f} 元估算，"
+            f"明日可交易區間約為 "
+            f"{entry_plan['tomorrow_lower']:.2f}～"
+            f"{entry_plan['tomorrow_upper']:.2f} 元。"
+        )
+    else:
+        st.info(
+            f"以今日最後成交價 "
+            f"{entry_plan['limit_reference']:.2f} 元估算，"
+            f"明日可交易區間約為 "
+            f"{entry_plan['tomorrow_lower']:.2f}～"
+            f"{entry_plan['tomorrow_upper']:.2f} 元。"
+        )
+
+    plan_rows = [
+        {
+            "項目": "明日估計可交易區間",
+            "價位": (
+                f"{entry_plan['tomorrow_lower']:.2f}～"
+                f"{entry_plan['tomorrow_upper']:.2f}"
+            ),
+            "使用方式": "盤中為暫估；今日收盤後重新分析較準",
+        },
+        {
+            "項目": "明日拉回承接區",
+            "價位": (
+                f"{entry_plan['pullback_low']:.2f}～"
+                f"{entry_plan['pullback_high']:.2f}"
+            ),
+            "使用方式": "到區間後仍需看到止跌，不是碰到就買",
+        },
+        {
+            "項目": "明日強勢突破價",
+            "價位": f"{entry_plan['breakout']:.2f}",
+            "使用方式": "帶量站穩才算，且不會超過估計漲停價",
+        },
+        {
+            "項目": "明日風險失效價",
+            "價位": f"{entry_plan['stop']:.2f}",
+            "使用方式": "跌破代表明日劇本失效",
+        },
+        {
+            "項目": "明日第一目標",
+            "價位": f"{entry_plan['target1']:.2f}",
+            "使用方式": "可先減碼或移動停損",
+        },
+        {
+            "項目": entry_plan["target2_label"],
+            "價位": f"{entry_plan['target2']:.2f}",
+            "使用方式": (
+                "超過明日估計漲停，屬多日目標"
+                if entry_plan["target2_is_multiday"]
+                else "明日強勢延伸目標"
+            ),
+        },
+    ]
+
+    if not pd.isna(entry_plan["multi_day_resistance"]):
+        plan_rows.append(
             {
-                "項目": "拉回承接區",
-                "價位": (
-                    f"{entry_plan['pullback_low']:.2f}～"
-                    f"{entry_plan['pullback_high']:.2f}"
+                "項目": "多日歷史壓力位",
+                "價位": f"{entry_plan['multi_day_resistance']:.2f}",
+                "使用方式": (
+                    "這是近期高點壓力，不是明日突破價"
                 ),
-                "使用方式": "到區間後仍需看到止跌，不是碰到就買",
-            },
-            {
-                "項目": "強勢突破價",
-                "價位": f"{entry_plan['breakout']:.2f}",
-                "使用方式": "帶量站穩才算，瞬間刺穿不算",
-            },
-            {
-                "項目": "風險失效價",
-                "價位": f"{entry_plan['stop']:.2f}",
-                "使用方式": "跌破代表原本劇本失效",
-            },
-            {
-                "項目": "第一目標",
-                "價位": f"{entry_plan['target1']:.2f}",
-                "使用方式": "可先減碼或移動停損",
-            },
-            {
-                "項目": "第二目標",
-                "價位": f"{entry_plan['target2']:.2f}",
-                "使用方式": "強勢續抱目標，不保證一定到",
-            },
-        ]
+            }
+        )
+
+    plan_table = pd.DataFrame(plan_rows)
+    st.dataframe(
+        plan_table,
+        hide_index=True,
+        use_container_width=True,
     )
-    st.dataframe(plan_table, hide_index=True, use_container_width=True)
 
     st.caption(
-        f"以目前價 {entry_plan['current']:.2f}、ATR、近期高低點、"
-        f"均線與大盤情境估算；第一目標風險報酬比約 "
+        f"以目前價 {entry_plan['current']:.2f}、ATR、近端支撐壓力、"
+        f"合法漲跌幅與大盤情境估算；第一目標風險報酬比約 "
         f"{entry_plan['reward_risk']:.2f}。"
     )
 
@@ -2593,11 +3106,64 @@ with tabs[2]:
     )
 
 with tabs[3]:
+    st.subheader("📈 精緻K線與量價結構")
+
+    chart_price = (
+        float(realtime_quote["price"])
+        if realtime_quote is not None
+        else float(latest["Close"])
+    )
+    chart_open = (
+        float(realtime_quote.get("open", np.nan))
+        if realtime_quote is not None
+        else float(latest["Open"])
+    )
+    chart_high = (
+        float(realtime_quote.get("high", np.nan))
+        if realtime_quote is not None
+        else float(latest["High"])
+    )
+    chart_low = (
+        float(realtime_quote.get("low", np.nan))
+        if realtime_quote is not None
+        else float(latest["Low"])
+    )
+    chart_volume = (
+        float(realtime_quote.get("volume", np.nan))
+        if realtime_quote is not None
+        else float(latest["Volume"])
+    )
+
+    k1, k2 = st.columns(2)
+    with k1:
+        st.metric(
+            "目前／最近價格",
+            f"{chart_price:.2f}",
+        )
+        st.metric(
+            "今日開盤",
+            f"{chart_open:.2f}" if not pd.isna(chart_open) else "無資料",
+        )
+    with k2:
+        st.metric(
+            "今日高／低",
+            (
+                f"{chart_high:.2f}／{chart_low:.2f}"
+                if not pd.isna(chart_high) and not pd.isna(chart_low)
+                else "無資料"
+            ),
+        )
+        st.metric(
+            "今日成交量",
+            f"{chart_volume:,.0f}" if not pd.isna(chart_volume) else "無資料",
+        )
+
     st.plotly_chart(
         make_price_chart(
             data,
             ticker,
             chart_days=chart_days,
+            realtime_quote=realtime_quote,
         ),
         use_container_width=True,
         config={
@@ -2609,7 +3175,11 @@ with tabs[3]:
             "responsive": True,
         },
     )
-    st.caption(f"K線目前顯示近 {min(chart_days, len(data))} 個交易日；""已移除週末空白並鎖定觸控，手指滑過只會捲動頁面。")
+    st.caption(
+        "三層圖包含K線、5／20／60日均線、布林通道、成交量與BIAS。"
+        "今日盤中K棒只用來展示，不會混入AI完整日K模型；"
+        "圖表已鎖定觸控，手指滑過只會捲動頁面。"
+    )
 
 with tabs[4]:
     r1, r2 = st.columns(2)
@@ -2641,6 +3211,12 @@ with tabs[4]:
     )
 
 with tabs[5]:
+    st.subheader("🧾 回測模擬交易")
+    st.warning(
+        "以下是策略根據歷史行情產生的模擬買賣，"
+        "不是你的券商真實成交紀錄。"
+    )
+
     if trades.empty:
         st.info("這段期間沒有觸發完整交易。")
     else:
