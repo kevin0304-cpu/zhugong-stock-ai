@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import html
 import math
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -96,6 +97,56 @@ st.markdown(
         width: 100%;
         border-radius: 14px;
     }
+
+    /* 手機圖表全面防誤觸：觸碰只負責上下捲動頁面 */
+    div[data-testid="stPlotlyChart"],
+    div[data-testid="stPlotlyChart"] *,
+    .js-plotly-plot,
+    .js-plotly-plot * {
+        pointer-events: none !important;
+        touch-action: pan-y !important;
+        user-select: none !important;
+        -webkit-user-select: none !important;
+    }
+
+    .feature-bars {
+        display: grid;
+        gap: 12px;
+        margin: 8px 0 18px 0;
+    }
+    .feature-row {
+        padding: 10px 12px;
+        border: 1px solid rgba(128,128,128,.22);
+        border-radius: 14px;
+        background: rgba(127,127,127,.04);
+    }
+    .feature-head {
+        display: flex;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 7px;
+        font-size: .92rem;
+    }
+    .feature-name {
+        font-weight: 700;
+        overflow-wrap: anywhere;
+    }
+    .feature-value {
+        opacity: .78;
+        white-space: nowrap;
+    }
+    .feature-track {
+        height: 10px;
+        border-radius: 999px;
+        overflow: hidden;
+        background: rgba(128,128,128,.20);
+    }
+    .feature-fill {
+        height: 100%;
+        border-radius: 999px;
+        background: currentColor;
+        opacity: .75;
+    }
     @media (max-width: 640px) {
         .block-container {
             padding-left: .85rem;
@@ -113,7 +164,7 @@ st.markdown(
     """
     <div class="hero">
       <div class="hero-title">📈 主公台股 AI 雷達</div>
-      <div class="hero-sub">個股AI × 明日大盤 × 國際市場 × 新聞風險｜手機作戰版</div>
+      <div class="hero-sub">完整技術分析 × 明日點位 × 大盤預測 × 國際時事｜圖表防誤觸版</div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -878,12 +929,24 @@ def make_price_chart(data: pd.DataFrame, ticker: str) -> go.Figure:
         )
     )
 
+    fig.update_traces(hoverinfo="skip")
     fig.update_layout(
         title=f"{ticker} 近一年走勢",
         height=480,
         margin=dict(l=8, r=8, t=45, b=8),
         xaxis_rangeslider_visible=False,
         legend=dict(orientation="h", y=1.02, x=0),
+        dragmode=False,
+        hovermode=False,
+        clickmode="none",
+        xaxis=dict(
+            fixedrange=True,
+            showspikes=False,
+        ),
+        yaxis=dict(
+            fixedrange=True,
+            showspikes=False,
+        ),
     )
     return fig
 
@@ -893,11 +956,23 @@ def make_equity_chart(bt: pd.DataFrame, initial_cash: float) -> go.Figure:
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=bt.index, y=bt["equity"], name="AI策略"))
     fig.add_trace(go.Scatter(x=bt.index, y=benchmark, name="買進持有"))
+    fig.update_traces(hoverinfo="skip")
     fig.update_layout(
         title="資產曲線",
         height=390,
         margin=dict(l=8, r=8, t=45, b=8),
         legend=dict(orientation="h", y=1.02, x=0),
+        dragmode=False,
+        hovermode=False,
+        clickmode="none",
+        xaxis=dict(
+            fixedrange=True,
+            showspikes=False,
+        ),
+        yaxis=dict(
+            fixedrange=True,
+            showspikes=False,
+        ),
     )
     return fig
 
@@ -906,6 +981,40 @@ def fmt_pct(value: float) -> str:
     if pd.isna(value):
         return "無資料"
     return f"{value:.1%}"
+
+
+def render_feature_importance_bars(importance: pd.DataFrame) -> None:
+    """用純 HTML 顯示靜態長條，避免手機觸碰時圖表縮放或跑位。"""
+    if importance.empty:
+        st.info("模型重要度暫無資料。")
+        return
+
+    max_value = float(importance["重要度"].max())
+    rows = []
+
+    for _, item in importance.iterrows():
+        feature = html.escape(str(item["特徵"]))
+        value = float(item["重要度"])
+        width = 0.0 if max_value <= 0 else value / max_value * 100
+
+        rows.append(
+            f"""
+            <div class="feature-row">
+              <div class="feature-head">
+                <span class="feature-name">{feature}</span>
+                <span class="feature-value">{value:.2%}</span>
+              </div>
+              <div class="feature-track">
+                <div class="feature-fill" style="width:{width:.1f}%"></div>
+              </div>
+            </div>
+            """
+        )
+
+    st.markdown(
+        '<div class="feature-bars">' + "".join(rows) + "</div>",
+        unsafe_allow_html=True,
+    )
 
 
 
@@ -1845,6 +1954,21 @@ with st.form("mobile_analysis_form", clear_on_submit=False, border=True):
         use_container_width=True,
     )
 
+# 保留原本的更新功能，但收在獨立區塊，避免滑動畫面時誤觸。
+with st.expander("🔄 資料更新（需要時再按）", expanded=False):
+    st.caption("行情通常會自動更新。若日期或即時價異常，再按下面按鈕。")
+    if st.button(
+        "🔄 清除快取並重新抓取最新行情",
+        key="force_refresh_market_data",
+        use_container_width=True,
+    ):
+        st.cache_data.clear()
+        st.session_state["market_refresh_done"] = True
+        st.rerun()
+
+if st.session_state.pop("market_refresh_done", False):
+    st.success("行情快取已清除。請選好股票後，再按一次『開始 AI 分析』。")
+
 if not analyze:
     st.info("選好股票後，按一次「開始 AI 分析」即可。")
     st.caption("滑動頁面不會改變參數；只有按下分析按鈕才會送出設定。")
@@ -2056,8 +2180,8 @@ entry_plan = build_tomorrow_entry_plan(
 
 tabs = st.tabs(
     [
+        "今日技術",
         "明日作戰",
-        "今日判讀",
         "國際雷達",
         "走勢圖",
         "策略回測",
@@ -2066,6 +2190,139 @@ tabs = st.tabs(
 )
 
 with tabs[0]:
+    st.subheader("📊 今日完整技術分析")
+
+    st.markdown(
+        f"""
+        <div class="signal-card">
+          <div class="signal-title">{signal_title}</div>
+          <div class="signal-note">{signal_note}</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    st.markdown("#### 技術條件逐項拆解")
+    for item in score_notes:
+        st.write(f"• {item}")
+
+    trend_5 = "站上" if latest["Close"] > latest["sma_5"] else "跌破"
+    trend_20 = "站上" if latest["Close"] > latest["sma_20"] else "跌破"
+    trend_60 = "站上" if latest["Close"] > latest["sma_60"] else "跌破"
+    kd_state = (
+        "多方排列"
+        if latest["stoch_k"] > latest["stoch_d"]
+        else "空方排列"
+    )
+    macd_state = (
+        "紅柱／多方動能"
+        if latest["macd_hist"] > 0
+        else "綠柱縮短／動能改善"
+        if latest["macd_hist_change"] > 0
+        else "綠柱擴大／動能轉弱"
+    )
+    bb_state = (
+        "接近上軌，注意追高"
+        if latest["bb_position"] >= 0.85
+        else "接近下軌，觀察止跌"
+        if latest["bb_position"] <= 0.20
+        else "位於通道中段"
+    )
+
+    detail_table = pd.DataFrame(
+        [
+            {
+                "分析項目": "均線趨勢",
+                "目前數值": (
+                    f"5日 {latest['sma_5']:.2f}｜"
+                    f"20日 {latest['sma_20']:.2f}｜"
+                    f"60日 {latest['sma_60']:.2f}"
+                ),
+                "判讀": f"{trend_5}5日、{trend_20}20日、{trend_60}60日",
+            },
+            {
+                "分析項目": "KD",
+                "目前數值": f"K {latest['stoch_k']:.1f}｜D {latest['stoch_d']:.1f}",
+                "判讀": kd_state,
+            },
+            {
+                "分析項目": "MACD",
+                "目前數值": (
+                    f"MACD {latest['macd']:.3f}｜"
+                    f"Signal {latest['macd_signal']:.3f}｜"
+                    f"柱 {latest['macd_hist']:.3f}"
+                ),
+                "判讀": macd_state,
+            },
+            {
+                "分析項目": "RSI",
+                "目前數值": f"{latest['rsi_14']:.1f}",
+                "判讀": (
+                    "偏熱"
+                    if latest["rsi_14"] >= 70
+                    else "偏弱"
+                    if latest["rsi_14"] <= 35
+                    else "中性"
+                ),
+            },
+            {
+                "分析項目": "布林通道",
+                "目前數值": (
+                    f"下 {latest['bb_lower']:.2f}｜"
+                    f"中 {latest['bb_mid']:.2f}｜"
+                    f"上 {latest['bb_upper']:.2f}"
+                ),
+                "判讀": bb_state,
+            },
+            {
+                "分析項目": "波動與量能",
+                "目前數值": (
+                    f"ATR {latest['atr_14']:.2f}｜"
+                    f"量比 {latest['volume_ratio_20']:.2f}"
+                ),
+                "判讀": (
+                    "量能高於20日均量"
+                    if latest["volume_ratio_20"] >= 1
+                    else "量能低於20日均量"
+                ),
+            },
+        ]
+    )
+    st.dataframe(detail_table, hide_index=True, use_container_width=True)
+
+    st.markdown("#### AI與技術面合併判斷")
+    a1, a2, a3 = st.columns(3)
+    with a1:
+        st.metric("AI達標機率", f"{probability:.1%}")
+    with a2:
+        st.metric("技術分數", f"{score} / 5")
+    with a3:
+        st.metric(
+            "技術風險",
+            "偏高"
+            if latest["rsi_14"] >= 75 or latest["bb_position"] > 1
+            else "中等"
+            if score in {2, 3}
+            else "較低",
+        )
+
+    importance = pd.DataFrame(
+        {
+            "特徵": FEATURES,
+            "重要度": model.feature_importances_,
+        }
+    ).sort_values("重要度", ascending=False).head(8)
+
+    st.markdown("#### 模型最在意的8個訊號")
+    render_feature_importance_bars(importance)
+    st.caption("此圖已鎖定為靜態，滑動畫面不會改變或縮放。")
+
+    st.caption(
+        "今日技術頁保留原本的KD、MACD、布林、RSI、均線、量能、"
+        "AI機率與模型特徵；明日點位與國際資訊只是新增，不會取代原分析。"
+    )
+
+with tabs[1]:
     forecast = market_forecast
     st.subheader("🔮 明日台股大盤情境")
 
@@ -2086,15 +2343,9 @@ with tabs[0]:
 
     f1, f2 = st.columns(2)
     with f1:
-        st.metric(
-            "明日偏多機率",
-            f"{forecast['probability']:.0%}",
-        )
+        st.metric("明日偏多機率", f"{forecast['probability']:.0%}")
     with f2:
-        st.metric(
-            "預估單日波動",
-            f"±{forecast['expected_swing']:.1%}",
-        )
+        st.metric("預估單日波動", f"±{forecast['expected_swing']:.1%}")
 
     now_taipei = datetime.now(ZoneInfo("Asia/Taipei"))
     if now_taipei.time() < datetime.strptime("13:30", "%H:%M").time():
@@ -2122,7 +2373,7 @@ with tabs[0]:
                     f"{entry_plan['pullback_low']:.2f}～"
                     f"{entry_plan['pullback_high']:.2f}"
                 ),
-                "使用方式": "到區間後仍需看到止跌，不是碰到就閉眼買",
+                "使用方式": "到區間後仍需看到止跌，不是碰到就買",
             },
             {
                 "項目": "強勢突破價",
@@ -2146,11 +2397,7 @@ with tabs[0]:
             },
         ]
     )
-    st.dataframe(
-        plan_table,
-        hide_index=True,
-        use_container_width=True,
-    )
+    st.dataframe(plan_table, hide_index=True, use_container_width=True)
 
     st.caption(
         f"以目前價 {entry_plan['current']:.2f}、ATR、近期高低點、"
@@ -2162,41 +2409,6 @@ with tabs[0]:
         "這些是研究型情境價位，不是保證獲利的明牌。"
         "跳空、重大新聞、法說與處置股會讓價位失效。"
     )
-
-with tabs[1]:
-    st.subheader("技術面拆解")
-    for item in score_notes:
-        st.write(f"• {item}")
-
-    st.subheader("核心指標")
-    indicator_table = pd.DataFrame(
-        {
-            "指標": ["K", "D", "RSI", "MACD柱", "布林位置", "20日量比"],
-            "數值": [
-                f"{latest['stoch_k']:.1f}",
-                f"{latest['stoch_d']:.1f}",
-                f"{latest['rsi_14']:.1f}",
-                f"{latest['macd_hist']:.3f}",
-                f"{latest['bb_position']:.2f}",
-                f"{latest['volume_ratio_20']:.2f}",
-            ],
-        }
-    )
-    st.dataframe(
-        indicator_table,
-        hide_index=True,
-        use_container_width=True,
-    )
-
-    importance = pd.DataFrame(
-        {
-            "特徵": FEATURES,
-            "重要度": model.feature_importances_,
-        }
-    ).sort_values("重要度", ascending=False).head(8)
-
-    st.subheader("模型最在意的 8 個訊號")
-    st.bar_chart(importance.set_index("特徵"))
 
 with tabs[2]:
     st.subheader("🌍 國際市場風向")
@@ -2216,11 +2428,7 @@ with tabs[2]:
             }
         )
 
-    st.dataframe(
-        pd.DataFrame(factor_rows),
-        hide_index=True,
-        use_container_width=True,
-    )
+    st.dataframe(pd.DataFrame(factor_rows), hide_index=True, use_container_width=True)
 
     st.subheader("最重要的推動因子")
     for driver in market_forecast["drivers"]:
@@ -2233,16 +2441,11 @@ with tabs[2]:
 
     st.subheader("📰 近24小時國際事件")
     if not global_news:
-        st.info(
-            "新聞來源暫時沒有回傳資料；大盤模型仍會使用國際行情。"
-        )
+        st.info("新聞來源暫時沒有回傳資料；大盤模型仍會使用國際行情。")
     else:
         ranked_news = sorted(
             global_news,
-            key=lambda item: (
-                abs(item["score"]),
-                item["published"],
-            ),
+            key=lambda item: (abs(item["score"]), item["published"]),
             reverse=True,
         )[:10]
 
@@ -2254,9 +2457,7 @@ with tabs[2]:
                 if item["impact"] == "偏利空"
                 else "⚪"
             )
-            st.markdown(
-                f"{icon} **[{item['title']}]({item['url']})**"
-            )
+            st.markdown(f"{icon} **[{item['title']}]({item['url']})**")
             st.caption(
                 f"{item['domain']}｜{item['impact']}｜"
                 f"{item['published'][:19]}"
@@ -2271,8 +2472,16 @@ with tabs[3]:
     st.plotly_chart(
         make_price_chart(data, ticker),
         use_container_width=True,
-        config={"displayModeBar": False},
+        config={
+            "displayModeBar": False,
+            "staticPlot": True,
+            "scrollZoom": False,
+            "doubleClick": False,
+            "showTips": False,
+            "responsive": True,
+        },
     )
+    st.caption("K線圖已鎖定為靜態，手指滑過只會捲動頁面。")
 
 with tabs[4]:
     r1, r2 = st.columns(2)
@@ -2288,10 +2497,18 @@ with tabs[4]:
     st.plotly_chart(
         make_equity_chart(bt, float(initial_cash)),
         use_container_width=True,
-        config={"displayModeBar": False},
+        config={
+            "displayModeBar": False,
+            "staticPlot": True,
+            "scrollZoom": False,
+            "doubleClick": False,
+            "showTips": False,
+            "responsive": True,
+        },
     )
+    st.caption("資產曲線已鎖定為靜態，不會因觸碰而平移或縮放。")
     st.caption(
-        "回測已計入預設券商手續費 0.1425% 與股票賣出證交稅 0.3%；"
+        "回測已計入預設券商手續費0.1425%與股票賣出證交稅0.3%；"
         "未計滑價、零股價差、股利與融資成本。"
     )
 
@@ -2300,18 +2517,10 @@ with tabs[5]:
         st.info("這段期間沒有觸發完整交易。")
     else:
         shown = trades.copy()
-        shown["報酬率"] = shown["報酬率"].map(
-            lambda value: f"{value:.1%}"
-        )
-        st.dataframe(
-            shown,
-            hide_index=True,
-            use_container_width=True,
-        )
+        shown["報酬率"] = shown["報酬率"].map(lambda value: f"{value:.1%}")
+        st.dataframe(shown, hide_index=True, use_container_width=True)
 
-        csv_bytes = trades.to_csv(
-            index=False,
-        ).encode("utf-8-sig")
+        csv_bytes = trades.to_csv(index=False).encode("utf-8-sig")
         st.download_button(
             "⬇️ 下載交易紀錄 CSV",
             data=csv_bytes,
