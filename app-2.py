@@ -164,7 +164,7 @@ st.markdown(
     """
     <div class="hero">
       <div class="hero-title">📈 主公台股 AI 雷達</div>
-      <div class="hero-sub">完整技術分析 × 明日點位 × 大盤預測 × 國際時事｜圖表防誤觸版</div>
+      <div class="hero-sub">完整技術分析 × 明日點位 × 個人均價 × 國際雷達｜手機完整版 V8</div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -194,6 +194,28 @@ FEATURES = [
     "bb_position", "bb_width",
     "atr_pct", "volume_ratio_20", "range_pct",
 ]
+
+
+FEATURE_LABELS = {
+    "ret_1": "1日漲跌",
+    "ret_5": "5日漲跌",
+    "ret_20": "20日漲跌",
+    "sma_5_ratio": "股價相對5日線",
+    "sma_20_ratio": "股價相對20日線",
+    "sma_60_ratio": "股價相對60日線",
+    "rsi_14": "RSI強弱",
+    "macd": "MACD",
+    "macd_signal": "MACD訊號線",
+    "macd_hist": "MACD柱狀體",
+    "macd_hist_change": "MACD柱變化",
+    "stoch_k": "KD指標K值",
+    "stoch_d": "KD指標D值",
+    "bb_position": "布林通道位置",
+    "bb_width": "布林通道寬度",
+    "atr_pct": "ATR波動率",
+    "volume_ratio_20": "20日成交量比",
+    "range_pct": "當日振幅",
+}
 
 
 @dataclass
@@ -892,8 +914,14 @@ def backtest(data: pd.DataFrame, cfg: StrategyConfig) -> tuple[pd.DataFrame, pd.
     return bt, trades_df, metrics
 
 
-def make_price_chart(data: pd.DataFrame, ticker: str) -> go.Figure:
-    view = data.tail(260).copy()
+def make_price_chart(
+    data: pd.DataFrame,
+    ticker: str,
+    chart_days: int = 90,
+) -> go.Figure:
+    """手機易讀版K線：縮短顯示期間、移除週末空白並鎖定觸控。"""
+    available_days = max(20, min(int(chart_days), len(data)))
+    view = data.tail(available_days).copy()
     fig = go.Figure()
 
     fig.add_trace(
@@ -904,20 +932,39 @@ def make_price_chart(data: pd.DataFrame, ticker: str) -> go.Figure:
             low=view["Low"],
             close=view["Close"],
             name="K線",
+            increasing_line_width=1.25,
+            decreasing_line_width=1.25,
         )
     )
+
     fig.add_trace(
-        go.Scatter(x=view.index, y=view["sma_20"], name="20日線", line=dict(width=1.4))
-    )
-    fig.add_trace(
-        go.Scatter(x=view.index, y=view["sma_60"], name="60日線", line=dict(width=1.4))
+        go.Scatter(
+            x=view.index,
+            y=view["sma_20"],
+            name="20日線",
+            mode="lines",
+            line=dict(width=1.8),
+        )
     )
     fig.add_trace(
         go.Scatter(
             x=view.index,
+            y=view["sma_60"],
+            name="60日線",
+            mode="lines",
+            line=dict(width=1.8),
+        )
+    )
+
+    # 上軌先畫，下軌再填色到上軌，減少兩條虛線造成的視覺擁擠。
+    fig.add_trace(
+        go.Scatter(
+            x=view.index,
             y=view["bb_upper"],
-            name="布林上軌",
-            line=dict(width=1, dash="dot"),
+            name="布林通道",
+            mode="lines",
+            line=dict(width=0.8, dash="dot"),
+            hoverinfo="skip",
         )
     )
     fig.add_trace(
@@ -925,27 +972,49 @@ def make_price_chart(data: pd.DataFrame, ticker: str) -> go.Figure:
             x=view.index,
             y=view["bb_lower"],
             name="布林下軌",
-            line=dict(width=1, dash="dot"),
+            mode="lines",
+            line=dict(width=0.8, dash="dot"),
+            fill="tonexty",
+            fillcolor="rgba(128,128,128,0.08)",
+            showlegend=False,
+            hoverinfo="skip",
         )
     )
 
+    price_min = float(view["Low"].min())
+    price_max = float(view["High"].max())
+    padding = max((price_max - price_min) * 0.08, price_max * 0.01)
+
     fig.update_traces(hoverinfo="skip")
     fig.update_layout(
-        title=f"{ticker} 近一年走勢",
-        height=480,
-        margin=dict(l=8, r=8, t=45, b=8),
+        title=f"{ticker}｜近 {available_days} 個交易日",
+        height=560,
+        margin=dict(l=8, r=8, t=62, b=74),
         xaxis_rangeslider_visible=False,
-        legend=dict(orientation="h", y=1.02, x=0),
+        legend=dict(
+            orientation="h",
+            y=-0.16,
+            x=0,
+            font=dict(size=10),
+            bgcolor="rgba(0,0,0,0)",
+        ),
         dragmode=False,
         hovermode=False,
         clickmode="none",
+        bargap=0.05,
         xaxis=dict(
             fixedrange=True,
             showspikes=False,
+            tickformat="%m/%d",
+            rangebreaks=[
+                dict(bounds=["sat", "mon"]),
+            ],
         ),
         yaxis=dict(
             fixedrange=True,
             showspikes=False,
+            range=[price_min - padding, price_max + padding],
+            tickformat=".2f",
         ),
     )
     return fig
@@ -984,38 +1053,28 @@ def fmt_pct(value: float) -> str:
 
 
 def render_feature_importance_bars(importance: pd.DataFrame) -> None:
-    """用純 HTML 顯示靜態長條，避免手機觸碰時圖表縮放或跑位。"""
+    """使用Streamlit原生元件，避免HTML在手機上被當成文字顯示。"""
     if importance.empty:
         st.info("模型重要度暫無資料。")
         return
 
     max_value = float(importance["重要度"].max())
-    rows = []
+    if max_value <= 0:
+        max_value = 1.0
 
     for _, item in importance.iterrows():
-        feature = html.escape(str(item["特徵"]))
+        feature_key = str(item["特徵"])
+        feature_name = FEATURE_LABELS.get(feature_key, feature_key)
         value = float(item["重要度"])
-        width = 0.0 if max_value <= 0 else value / max_value * 100
+        relative_value = float(np.clip(value / max_value, 0.0, 1.0))
 
-        rows.append(
-            f"""
-            <div class="feature-row">
-              <div class="feature-head">
-                <span class="feature-name">{feature}</span>
-                <span class="feature-value">{value:.2%}</span>
-              </div>
-              <div class="feature-track">
-                <div class="feature-fill" style="width:{width:.1f}%"></div>
-              </div>
-            </div>
-            """
-        )
+        left, right = st.columns([3, 1])
+        with left:
+            st.markdown(f"**{feature_name}**")
+        with right:
+            st.markdown(f"`{value:.2%}`")
 
-    st.markdown(
-        '<div class="feature-bars">' + "".join(rows) + "</div>",
-        unsafe_allow_html=True,
-    )
-
+        st.progress(relative_value)
 
 
 # -----------------------------
@@ -1892,6 +1951,36 @@ with st.form("mobile_analysis_form", clear_on_submit=False, border=True):
             format_func=lambda value: f"{value:.0f}%",
         )
 
+    chart_period = st.selectbox(
+        "K線顯示範圍",
+        options=[
+            "近30個交易日",
+            "近60個交易日",
+            "近90個交易日",
+            "近180個交易日",
+            "近250個交易日",
+        ],
+        index=2,
+        help="只改變走勢圖顯示範圍，不影響AI訓練與回測。",
+    )
+    chart_days = {
+        "近30個交易日": 30,
+        "近60個交易日": 60,
+        "近90個交易日": 90,
+        "近180個交易日": 180,
+        "近250個交易日": 250,
+    }[chart_period]
+
+    average_cost = st.number_input(
+        "💰 我的持股均價（選填）",
+        min_value=0.0,
+        max_value=1_000_000.0,
+        value=0.0,
+        step=0.5,
+        format="%.2f",
+        help="填0代表不顯示。均價只用來計算你的持股損益，不會改變AI模型與回測。",
+    )
+
     with st.expander("進階參數（通常不用改）"):
         p1, p2 = st.columns(2)
         with p1:
@@ -2169,6 +2258,41 @@ if realtime_quote is not None:
 st.caption(
     "AI達標機率以最新完整日K計算；盤中即時價只供觀看，不直接塞進日線模型。"
 )
+
+if average_cost > 0:
+    personal_return = display_price / average_cost - 1
+    avg1, avg2 = st.columns(2)
+
+    with avg1:
+        st.metric(
+            "我的持股均價",
+            f"{average_cost:.2f}",
+        )
+    with avg2:
+        st.metric(
+            "目前均價損益率",
+            f"{personal_return:+.2%}",
+            delta=f"{display_price - average_cost:+.2f} 元／股",
+        )
+
+    if display_price < average_cost:
+        recovery_needed = average_cost / display_price - 1
+        st.warning(
+            f"目前低於均價 {average_cost - display_price:.2f} 元；"
+            f"從現價回到均價約需上漲 {recovery_needed:.2%}。"
+        )
+    elif display_price > average_cost:
+        above_cost = display_price / average_cost - 1
+        st.success(
+            f"目前高於均價 {display_price - average_cost:.2f} 元；"
+            f"帳面報酬約 {above_cost:.2%}。"
+        )
+    else:
+        st.info("目前價格剛好等於你的持股均價。")
+
+    st.caption(
+        "均價分析未計入券商手續費、證交稅、股利與融資利息。"
+    )
 
 entry_plan = build_tomorrow_entry_plan(
     data,
@@ -2470,7 +2594,11 @@ with tabs[2]:
 
 with tabs[3]:
     st.plotly_chart(
-        make_price_chart(data, ticker),
+        make_price_chart(
+            data,
+            ticker,
+            chart_days=chart_days,
+        ),
         use_container_width=True,
         config={
             "displayModeBar": False,
@@ -2481,7 +2609,7 @@ with tabs[3]:
             "responsive": True,
         },
     )
-    st.caption("K線圖已鎖定為靜態，手指滑過只會捲動頁面。")
+    st.caption(f"K線目前顯示近 {min(chart_days, len(data))} 個交易日；""已移除週末空白並鎖定觸控，手指滑過只會捲動頁面。")
 
 with tabs[4]:
     r1, r2 = st.columns(2)
