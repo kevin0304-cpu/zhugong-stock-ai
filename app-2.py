@@ -4,6 +4,7 @@ import math
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from typing import Optional
+from urllib.parse import urlparse
 from zoneinfo import ZoneInfo
 
 import numpy as np
@@ -77,12 +78,19 @@ st.markdown(
         padding: 10px 12px;
         background: rgba(127,127,127,.045);
     }
-    div.stButton > button {
+    div.stButton > button,
+    div[data-testid="stFormSubmitButton"] > button {
         width: 100%;
         border-radius: 14px;
-        height: 3.1rem;
+        min-height: 3.2rem;
         font-size: 1.05rem;
         font-weight: 800;
+        touch-action: manipulation;
+    }
+    div[data-testid="stFormSubmitButton"] {
+        margin-top: 18px;
+        padding-top: 12px;
+        border-top: 1px solid rgba(128,128,128,.22);
     }
     div[data-testid="stDownloadButton"] > button {
         width: 100%;
@@ -105,7 +113,7 @@ st.markdown(
     """
     <div class="hero">
       <div class="hero-title">📈 主公台股 AI 雷達</div>
-      <div class="hero-sub">AI 機率 × KD × MACD × 布林通道 × 風險回測</div>
+      <div class="hero-sub">個股AI × 明日大盤 × 國際市場 × 新聞風險｜手機作戰版</div>
     </div>
     """,
     unsafe_allow_html=True,
@@ -900,70 +908,946 @@ def fmt_pct(value: float) -> str:
     return f"{value:.1%}"
 
 
+
+# -----------------------------
+# V5：國際市場、新聞、明日大盤與進場區
+# -----------------------------
+GLOBAL_MARKETS = {
+    "NQ=F": {
+        "name": "Nasdaq 100期貨",
+        "weight": 0.24,
+        "scale": 0.010,
+        "direction": 1,
+    },
+    "ES=F": {
+        "name": "S&P 500期貨",
+        "weight": 0.15,
+        "scale": 0.008,
+        "direction": 1,
+    },
+    "^SOX": {
+        "name": "費城半導體",
+        "weight": 0.22,
+        "scale": 0.015,
+        "direction": 1,
+    },
+    "^VIX": {
+        "name": "VIX恐慌指數",
+        "weight": 0.12,
+        "scale": 0.080,
+        "direction": -1,
+    },
+    "TWD=X": {
+        "name": "美元兌台幣",
+        "weight": 0.08,
+        "scale": 0.006,
+        "direction": -1,
+    },
+    "^TNX": {
+        "name": "美國10年債殖利率",
+        "weight": 0.08,
+        "scale": 0.035,
+        "direction": -1,
+    },
+    "CL=F": {
+        "name": "紐約原油",
+        "weight": 0.05,
+        "scale": 0.025,
+        "direction": -1,
+    },
+    "BTC-USD": {
+        "name": "比特幣風險偏好",
+        "weight": 0.03,
+        "scale": 0.035,
+        "direction": 1,
+    },
+}
+
+POSITIVE_NEWS_WORDS = {
+    "rate cut": 2.0,
+    "cuts rates": 2.0,
+    "stimulus": 1.6,
+    "ceasefire": 1.5,
+    "easing inflation": 1.6,
+    "inflation cools": 1.5,
+    "beats estimates": 1.1,
+    "record revenue": 1.1,
+    "chip demand": 1.4,
+    "ai demand": 1.3,
+    "upgrade": 0.9,
+    "rally": 0.7,
+    "surge": 0.5,
+    "降息": 2.0,
+    "刺激政策": 1.6,
+    "停火": 1.5,
+    "通膨降溫": 1.6,
+    "優於預期": 1.1,
+    "營收創高": 1.1,
+    "晶片需求": 1.4,
+    "上調評等": 0.9,
+}
+
+NEGATIVE_NEWS_WORDS = {
+    "tariff": -1.6,
+    "sanction": -1.5,
+    "export ban": -2.0,
+    "war": -1.3,
+    "attack": -1.6,
+    "recession": -2.0,
+    "rate hike": -1.8,
+    "inflation accelerates": -1.5,
+    "selloff": -1.2,
+    "crash": -2.0,
+    "default": -2.0,
+    "earthquake": -1.0,
+    "關稅": -1.6,
+    "制裁": -1.5,
+    "出口禁令": -2.0,
+    "戰爭": -1.3,
+    "攻擊": -1.6,
+    "衰退": -2.0,
+    "升息": -1.8,
+    "通膨升溫": -1.5,
+    "拋售": -1.2,
+    "崩盤": -2.0,
+    "違約": -2.0,
+}
+
+
+def _extract_close_series(frame: pd.DataFrame, symbol: str) -> pd.Series:
+    if frame is None or frame.empty:
+        return pd.Series(dtype=float)
+
+    try:
+        if isinstance(frame.columns, pd.MultiIndex):
+            level0 = frame.columns.get_level_values(0)
+            level1 = frame.columns.get_level_values(1)
+
+            if symbol in level0:
+                part = frame[symbol]
+                if "Close" in part.columns:
+                    return pd.to_numeric(part["Close"], errors="coerce").dropna()
+
+            if "Close" in level0 and symbol in level1:
+                return pd.to_numeric(
+                    frame["Close"][symbol],
+                    errors="coerce",
+                ).dropna()
+        elif "Close" in frame.columns:
+            return pd.to_numeric(frame["Close"], errors="coerce").dropna()
+    except Exception:
+        pass
+
+    return pd.Series(dtype=float)
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_global_market_snapshot() -> list[dict]:
+    symbols = list(GLOBAL_MARKETS.keys())
+    rows: list[dict] = []
+
+    try:
+        daily = yf.download(
+            tickers=" ".join(symbols),
+            period="12d",
+            interval="1d",
+            auto_adjust=True,
+            repair=True,
+            prepost=True,
+            progress=False,
+            threads=True,
+            group_by="ticker",
+        )
+    except Exception:
+        daily = pd.DataFrame()
+
+    try:
+        intraday = yf.download(
+            tickers="NQ=F ES=F",
+            period="5d",
+            interval="15m",
+            auto_adjust=True,
+            prepost=True,
+            progress=False,
+            threads=True,
+            group_by="ticker",
+        )
+    except Exception:
+        intraday = pd.DataFrame()
+
+    taipei_today = datetime.now(ZoneInfo("Asia/Taipei")).date()
+
+    for symbol, cfg in GLOBAL_MARKETS.items():
+        daily_close = _extract_close_series(daily, symbol)
+        if len(daily_close) < 2:
+            rows.append(
+                {
+                    "symbol": symbol,
+                    "name": cfg["name"],
+                    "price": np.nan,
+                    "change_pct": np.nan,
+                    "contribution": 0.0,
+                    "source": "資料暫缺",
+                }
+            )
+            continue
+
+        price = float(daily_close.iloc[-1])
+        baseline = float(daily_close.iloc[-2])
+        source = "最近日線"
+
+        if symbol in {"NQ=F", "ES=F"}:
+            intraday_close = _extract_close_series(intraday, symbol)
+            if not intraday_close.empty:
+                price = float(intraday_close.iloc[-1])
+
+                last_daily_date = pd.Timestamp(daily_close.index[-1]).date()
+                if last_daily_date >= taipei_today and len(daily_close) >= 2:
+                    baseline = float(daily_close.iloc[-2])
+                else:
+                    baseline = float(daily_close.iloc[-1])
+
+                source = "期貨盤中估算"
+
+        change_pct = price / baseline - 1 if baseline else np.nan
+        scaled = 0.0
+        if not pd.isna(change_pct):
+            scaled = float(
+                np.clip(
+                    change_pct / float(cfg["scale"]),
+                    -2.0,
+                    2.0,
+                )
+            )
+
+        contribution = (
+            scaled
+            * float(cfg["weight"])
+            * int(cfg["direction"])
+        )
+
+        rows.append(
+            {
+                "symbol": symbol,
+                "name": cfg["name"],
+                "price": price,
+                "change_pct": change_pct,
+                "contribution": contribution,
+                "source": source,
+            }
+        )
+
+    return rows
+
+
+def score_news_title(title: str) -> float:
+    lowered = title.lower()
+    score = 0.0
+
+    for word, weight in POSITIVE_NEWS_WORDS.items():
+        if word.lower() in lowered:
+            score += weight
+
+    for word, weight in NEGATIVE_NEWS_WORDS.items():
+        if word.lower() in lowered:
+            score += weight
+
+    return float(np.clip(score, -3.0, 3.0))
+
+
+@st.cache_data(ttl=600, show_spinner=False)
+def fetch_global_financial_news() -> list[dict]:
+    query = (
+        '("Federal Reserve" OR inflation OR tariff OR semiconductor '
+        'OR "AI chip" OR Taiwan OR China OR oil OR sanctions '
+        'OR recession OR war OR ceasefire)'
+    )
+    params = {
+        "query": query,
+        "mode": "artlist",
+        "maxrecords": 40,
+        "format": "jsonfeed",
+        "timespan": "24h",
+        "sort": "datedesc",
+    }
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
+            "Chrome/126.0 Mobile Safari/537.36"
+        )
+    }
+
+    try:
+        response = requests.get(
+            "https://api.gdeltproject.org/api/v2/doc/doc",
+            params=params,
+            headers=headers,
+            timeout=18,
+        )
+        response.raise_for_status()
+        payload = response.json()
+    except Exception:
+        return []
+
+    items = payload.get("items") or []
+    news: list[dict] = []
+    seen: set[str] = set()
+
+    for item in items:
+        title = str(item.get("title") or "").strip()
+        url = str(item.get("url") or item.get("external_url") or "").strip()
+
+        if not title or not url:
+            continue
+
+        dedup_key = re.sub(r"\W+", "", title.lower())[:100]
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+
+        domain = urlparse(url).netloc.replace("www.", "")
+        published = (
+            item.get("date_published")
+            or item.get("date_modified")
+            or ""
+        )
+        score = score_news_title(title)
+
+        if score > 0.4:
+            impact = "偏利多"
+        elif score < -0.4:
+            impact = "偏利空"
+        else:
+            impact = "中性"
+
+        news.append(
+            {
+                "title": title,
+                "url": url,
+                "domain": domain,
+                "published": str(published),
+                "score": score,
+                "impact": impact,
+            }
+        )
+
+    return news[:30]
+
+
+def _fetch_twse_index_month(month: date) -> pd.DataFrame:
+    params = {
+        "response": "json",
+        "date": month.strftime("%Y%m01"),
+    }
+    urls = [
+        "https://www.twse.com.tw/indicesReport/MI_5MINS_HIST",
+        "https://www.twse.com.tw/rwd/zh/TAIEX/MI_5MINS_HIST",
+    ]
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
+            "Chrome/126.0 Mobile Safari/537.36"
+        ),
+        "Accept": "application/json,text/plain,*/*",
+        "Referer": "https://www.twse.com.tw/",
+    }
+
+    payload = None
+    for url in urls:
+        try:
+            response = requests.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=15,
+            )
+            response.raise_for_status()
+            candidate = response.json()
+            if candidate.get("stat") == "OK" and candidate.get("data"):
+                payload = candidate
+                break
+        except Exception:
+            continue
+
+    if payload is None:
+        return pd.DataFrame(columns=["Open", "High", "Low", "Close"])
+
+    rows: list[dict] = []
+    for item in payload.get("data", []):
+        if len(item) < 5:
+            continue
+        try:
+            roc_year, month_no, day_no = [
+                int(part) for part in str(item[0]).split("/")
+            ]
+            day = pd.Timestamp(
+                year=roc_year + 1911,
+                month=month_no,
+                day=day_no,
+            )
+        except Exception:
+            continue
+
+        rows.append(
+            {
+                "Date": day,
+                "Open": _to_number(item[1]),
+                "High": _to_number(item[2]),
+                "Low": _to_number(item[3]),
+                "Close": _to_number(item[4]),
+            }
+        )
+
+    if not rows:
+        return pd.DataFrame(columns=["Open", "High", "Low", "Close"])
+
+    return (
+        pd.DataFrame(rows)
+        .set_index("Date")
+        .sort_index()
+        .dropna(subset=["Open", "High", "Low", "Close"])
+    )
+
+
+@st.cache_data(ttl=900, show_spinner=False)
+def fetch_taiex_history() -> pd.DataFrame:
+    today = datetime.now(ZoneInfo("Asia/Taipei")).date()
+    start = today - timedelta(days=210)
+    parts: list[pd.DataFrame] = []
+
+    for month in _month_starts(start, today):
+        frame = _fetch_twse_index_month(month)
+        if not frame.empty:
+            parts.append(frame)
+
+    if not parts:
+        return pd.DataFrame(columns=["Open", "High", "Low", "Close"])
+
+    data = pd.concat(parts).sort_index()
+    data = data[~data.index.duplicated(keep="last")]
+
+    now = datetime.now(ZoneInfo("Asia/Taipei"))
+    if now.time() < datetime.strptime("14:00", "%H:%M").time():
+        data = data[data.index.date < now.date()]
+
+    return data
+
+
+@st.cache_data(ttl=15, show_spinner=False)
+def fetch_taiex_realtime() -> Optional[dict]:
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": (
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 "
+                "Chrome/126.0 Mobile Safari/537.36"
+            ),
+            "Accept": "application/json,text/plain,*/*",
+            "Referer": "https://mis.twse.com.tw/stock/index.jsp",
+        }
+    )
+
+    try:
+        session.get(
+            "https://mis.twse.com.tw/stock/index.jsp",
+            timeout=12,
+        )
+        response = session.get(
+            "https://mis.twse.com.tw/stock/api/getStockInfo.jsp",
+            params={
+                "ex_ch": "tse_t00.tw",
+                "json": "1",
+                "delay": "0",
+                "_": int(datetime.now().timestamp() * 1000),
+            },
+            timeout=12,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        messages = payload.get("msgArray") or []
+        if not messages:
+            return None
+
+        quote = messages[0]
+        price = _to_number(quote.get("z"))
+        reference = _to_number(quote.get("y"))
+
+        if pd.isna(price):
+            price = reference
+        if pd.isna(price):
+            return None
+
+        change_pct = (
+            price / reference - 1
+            if not pd.isna(reference) and reference != 0
+            else np.nan
+        )
+
+        return {
+            "price": float(price),
+            "reference": (
+                float(reference)
+                if not pd.isna(reference)
+                else np.nan
+            ),
+            "change_pct": (
+                float(change_pct)
+                if not pd.isna(change_pct)
+                else np.nan
+            ),
+            "time": str(quote.get("t") or ""),
+            "date": str(quote.get("d") or ""),
+        }
+    except Exception:
+        return None
+
+
+def taiex_technical_score(index_data: pd.DataFrame) -> tuple[float, dict]:
+    if index_data is None or len(index_data) < 65:
+        return 0.0, {
+            "trend": "資料不足",
+            "atr_pct": np.nan,
+        }
+
+    close = index_data["Close"].astype(float)
+    high = index_data["High"].astype(float)
+    low = index_data["Low"].astype(float)
+
+    sma20 = close.rolling(20).mean()
+    sma60 = close.rolling(60).mean()
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+    macd = ema12 - ema26
+    signal = macd.ewm(span=9, adjust=False).mean()
+    hist = macd - signal
+
+    delta = close.diff()
+    gain = delta.clip(lower=0).rolling(14).mean()
+    loss = (-delta.clip(upper=0)).rolling(14).mean()
+    rs = gain / loss.replace(0, np.nan)
+    rsi = 100 - 100 / (1 + rs)
+
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [
+            high - low,
+            (high - prev_close).abs(),
+            (low - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    atr14 = tr.rolling(14).mean()
+
+    last = close.iloc[-1]
+    signals = []
+
+    signals.append(1.0 if last > sma20.iloc[-1] else -1.0)
+    signals.append(1.0 if last > sma60.iloc[-1] else -1.0)
+    signals.append(1.0 if hist.iloc[-1] > 0 else -1.0)
+    signals.append(
+        0.5
+        if hist.iloc[-1] > hist.iloc[-2]
+        else -0.5
+    )
+
+    latest_rsi = rsi.iloc[-1]
+    if pd.isna(latest_rsi):
+        signals.append(0.0)
+    elif 50 <= latest_rsi <= 70:
+        signals.append(0.6)
+    elif latest_rsi > 75:
+        signals.append(-0.4)
+    elif latest_rsi < 35:
+        signals.append(-0.3)
+    else:
+        signals.append(0.0)
+
+    score = float(np.mean(signals))
+    trend = (
+        "偏多"
+        if score >= 0.30
+        else "偏空"
+        if score <= -0.30
+        else "震盪"
+    )
+
+    return score, {
+        "trend": trend,
+        "close": float(last),
+        "sma20": float(sma20.iloc[-1]),
+        "sma60": float(sma60.iloc[-1]),
+        "rsi": float(latest_rsi) if not pd.isna(latest_rsi) else np.nan,
+        "macd_hist": float(hist.iloc[-1]),
+        "atr_pct": (
+            float(atr14.iloc[-1] / last)
+            if last and not pd.isna(atr14.iloc[-1])
+            else np.nan
+        ),
+    }
+
+
+def build_market_forecast(
+    global_rows: list[dict],
+    news: list[dict],
+    taiex_history: pd.DataFrame,
+    taiex_quote: Optional[dict],
+) -> dict:
+    usable_rows = [
+        row for row in global_rows
+        if not pd.isna(row.get("change_pct", np.nan))
+    ]
+
+    total_weight = sum(
+        GLOBAL_MARKETS[row["symbol"]]["weight"]
+        for row in usable_rows
+    )
+    global_score = (
+        sum(row["contribution"] for row in usable_rows) / total_weight
+        if total_weight
+        else 0.0
+    )
+
+    scored_news = [item["score"] for item in news if item["score"] != 0]
+    news_score = (
+        float(np.clip(np.mean(scored_news) / 2.0, -1.0, 1.0))
+        if scored_news
+        else 0.0
+    )
+
+    technical_score, technical_detail = taiex_technical_score(taiex_history)
+
+    live_score = 0.0
+    live_change = np.nan
+    if taiex_quote is not None:
+        live_change = taiex_quote.get("change_pct", np.nan)
+        if not pd.isna(live_change):
+            live_score = float(np.clip(live_change / 0.012, -1.5, 1.5))
+
+    raw_score = (
+        0.58 * global_score
+        + 0.14 * news_score
+        + 0.18 * technical_score
+        + 0.10 * live_score
+    )
+
+    bullish_probability = float(
+        1 / (1 + np.exp(-1.75 * raw_score))
+    )
+
+    if bullish_probability >= 0.60:
+        direction = "偏多"
+        icon = "🟢"
+    elif bullish_probability <= 0.42:
+        direction = "偏空"
+        icon = "🔴"
+    else:
+        direction = "震盪"
+        icon = "🟡"
+
+    available_count = len(usable_rows)
+    confidence = min(
+        88,
+        42
+        + available_count * 4
+        + (8 if len(news) >= 8 else 0)
+        + (8 if len(taiex_history) >= 65 else 0),
+    )
+
+    drivers = sorted(
+        usable_rows,
+        key=lambda row: abs(row["contribution"]),
+        reverse=True,
+    )[:5]
+
+    atr_pct = technical_detail.get("atr_pct", np.nan)
+    expected_swing = (
+        float(atr_pct)
+        if not pd.isna(atr_pct)
+        else 0.012
+    )
+
+    return {
+        "probability": bullish_probability,
+        "direction": direction,
+        "icon": icon,
+        "confidence": confidence,
+        "global_score": global_score,
+        "news_score": news_score,
+        "technical_score": technical_score,
+        "technical_detail": technical_detail,
+        "live_change": live_change,
+        "drivers": drivers,
+        "expected_swing": expected_swing,
+    }
+
+
+def taiwan_tick_size(price: float) -> float:
+    if price < 10:
+        return 0.01
+    if price < 50:
+        return 0.05
+    if price < 100:
+        return 0.10
+    if price < 500:
+        return 0.50
+    if price < 1000:
+        return 1.00
+    return 5.00
+
+
+def round_to_tick(
+    price: float,
+    mode: str = "nearest",
+) -> float:
+    tick = taiwan_tick_size(max(price, 0.01))
+    ratio = price / tick
+
+    if mode == "up":
+        rounded = math.ceil(ratio - 1e-9) * tick
+    elif mode == "down":
+        rounded = math.floor(ratio + 1e-9) * tick
+    else:
+        rounded = round(ratio) * tick
+
+    return round(float(rounded), 2)
+
+
+def build_tomorrow_entry_plan(
+    stock_data: pd.DataFrame,
+    realtime_quote: Optional[dict],
+    stock_probability: float,
+    technical_points: int,
+    market_forecast: dict,
+) -> dict:
+    latest = stock_data.iloc[-1]
+    current = (
+        float(realtime_quote["price"])
+        if realtime_quote is not None
+        else float(latest["Close"])
+    )
+
+    atr = float(latest.get("atr_14", np.nan))
+    if pd.isna(atr) or atr <= 0:
+        atr = current * 0.025
+
+    high = float(latest["High"])
+    low = float(latest["Low"])
+    close = float(latest["Close"])
+    pivot = (high + low + close) / 3
+    pivot_s1 = 2 * pivot - high
+    pivot_r1 = 2 * pivot - low
+
+    sma20 = float(latest.get("sma_20", np.nan))
+    bb_mid = float(latest.get("bb_mid", np.nan))
+    recent_support = float(stock_data["Low"].tail(12).quantile(0.25))
+    recent_high = float(stock_data["High"].tail(12).max())
+    intraday_high = (
+        float(realtime_quote.get("high", np.nan))
+        if realtime_quote is not None
+        else np.nan
+    )
+
+    support_candidates = [
+        pivot_s1,
+        recent_support,
+        current - 0.50 * atr,
+    ]
+    for value in [sma20, bb_mid]:
+        if not pd.isna(value) and value < current * 1.01:
+            support_candidates.append(value)
+
+    support_center = max(
+        value
+        for value in support_candidates
+        if value > 0 and value < current * 1.01
+    )
+    support_center = min(support_center, current - 0.10 * atr)
+
+    pullback_low = round_to_tick(
+        support_center - 0.18 * atr,
+        "down",
+    )
+    pullback_high = round_to_tick(
+        support_center + 0.12 * atr,
+        "up",
+    )
+
+    if pullback_high >= current:
+        pullback_high = round_to_tick(
+            current - taiwan_tick_size(current),
+            "down",
+        )
+
+    breakout_candidates = [recent_high, pivot_r1]
+    if not pd.isna(intraday_high):
+        breakout_candidates.append(intraday_high)
+
+    breakout = round_to_tick(
+        max(breakout_candidates) + taiwan_tick_size(current),
+        "up",
+    )
+    stop = round_to_tick(
+        min(
+            pullback_low - 0.55 * atr,
+            float(stock_data["Low"].tail(5).min()) - 0.10 * atr,
+        ),
+        "down",
+    )
+
+    entry_mid = (pullback_low + pullback_high) / 2
+    target1 = round_to_tick(entry_mid + 1.00 * atr, "up")
+    target2 = round_to_tick(entry_mid + 1.80 * atr, "up")
+
+    risk = max(entry_mid - stop, taiwan_tick_size(current))
+    reward = max(target1 - entry_mid, 0)
+    reward_risk = reward / risk
+
+    market_probability = market_forecast["probability"]
+
+    if market_probability < 0.42:
+        action = "大盤偏空，優先觀望"
+        strategy = "不追突破；只有跌到承接區且止跌，才考慮極小部位。"
+    elif stock_probability >= 0.65 and technical_points >= 4:
+        action = "個股與大盤共振偏多"
+        strategy = "可分兩批：承接區一批，突破價站穩再一批。"
+    elif stock_probability >= 0.55 and market_probability >= 0.50:
+        action = "條件尚可，只做拉回"
+        strategy = "不追高，等承接區出現止跌訊號再評估。"
+    else:
+        action = "訊號不足，等待"
+        strategy = "保留現金，突破與拉回條件都不成熟。"
+
+    return {
+        "current": current,
+        "pullback_low": pullback_low,
+        "pullback_high": pullback_high,
+        "breakout": breakout,
+        "stop": stop,
+        "target1": target1,
+        "target2": target2,
+        "reward_risk": reward_risk,
+        "action": action,
+        "strategy": strategy,
+    }
+
+
+def impact_text(contribution: float) -> str:
+    if contribution >= 0.04:
+        return "明顯利多"
+    if contribution > 0:
+        return "小幅利多"
+    if contribution <= -0.04:
+        return "明顯利空"
+    if contribution < 0:
+        return "小幅利空"
+    return "中性"
+
+
 # -----------------------------
 # 操作介面
 # -----------------------------
-with st.expander("⚙️ 分析設定", expanded=True):
-    selected = st.selectbox("選擇股票", list(PRESETS.keys()), index=0)
+st.markdown("### 📱 分析設定")
+st.caption("所有設定已鎖在表單內，滑動畫面不會再改到數值。")
+
+with st.form("mobile_analysis_form", clear_on_submit=False, border=True):
+    selected = st.selectbox(
+        "選擇股票",
+        list(PRESETS.keys()),
+        index=0,
+    )
 
     if selected == "自訂代碼":
         raw_ticker = st.text_input(
             "股票代碼",
             value="2337",
-            help="輸入台股四碼會自動補 .TW；也可輸入美股代碼，例如 AAPL。",
+            help="台股輸入四碼即可；上櫃股請輸入完整代碼，例如 6488.TWO。",
         )
         ticker = normalize_ticker(raw_ticker)
     else:
         ticker = PRESETS[selected]
 
-    c1, c2 = st.columns(2)
-    with c1:
-        start_date = st.date_input(
-            "開始日期",
-            value=date.today() - timedelta(days=365 * 8),
-            max_value=date.today(),
+    st.markdown("#### 快速設定")
+    q1, q2 = st.columns(2)
+    with q1:
+        forward_days = st.selectbox(
+            "預測天數",
+            options=[3, 5, 6, 10, 15, 20],
+            index=1,
+            help="預測未來幾個交易日。",
         )
-    with c2:
-        end_date = st.date_input(
-            "結束日期",
-            value=date.today(),
-            max_value=date.today(),
-        )
-
-    c3, c4 = st.columns(2)
-    with c3:
-        forward_days = st.slider("預測天數", 3, 20, 5)
-    with c4:
-        target_return_pct = st.slider("目標漲幅", 1.0, 15.0, 3.0, 0.5)
-
-    with st.expander("進階參數"):
-        buy_threshold_pct = st.slider("AI 進場門檻", 50, 80, 58)
-        sell_threshold_pct = st.slider("AI 轉弱門檻", 20, 55, 46)
-        stop_loss_pct = st.slider("停損", 3, 20, 8)
-        take_profit_pct = st.slider("停利", 5, 40, 15)
-        max_holding_days = st.slider("最長持有交易日", 5, 90, 30)
-        initial_cash = st.number_input(
-            "回測初始資金",
-            min_value=100_000,
-            max_value=100_000_000,
-            value=1_000_000,
-            step=100_000,
+    with q2:
+        target_return_pct = st.selectbox(
+            "目標漲幅",
+            options=[1.0, 2.0, 3.0, 5.0, 8.0, 10.0],
+            index=2,
+            format_func=lambda value: f"{value:.0f}%",
         )
 
-refresh_col, analyze_col = st.columns([1, 2])
-with refresh_col:
-    refresh = st.button("🔄 更新資料")
-with analyze_col:
-    analyze = st.button("🚀 開始 AI 分析", type="primary")
+    with st.expander("進階參數（通常不用改）"):
+        p1, p2 = st.columns(2)
+        with p1:
+            buy_threshold_pct = st.selectbox(
+                "AI 進場門檻",
+                options=[55, 58, 60, 65, 70],
+                index=1,
+                format_func=lambda value: f"{value}%",
+            )
+            stop_loss_pct = st.selectbox(
+                "停損",
+                options=[5, 8, 10, 12, 15, 20],
+                index=1,
+                format_func=lambda value: f"{value}%",
+            )
+            max_holding_days = st.selectbox(
+                "最長持有交易日",
+                options=[10, 20, 30, 45, 60, 90],
+                index=2,
+            )
+        with p2:
+            sell_threshold_pct = st.selectbox(
+                "AI 轉弱門檻",
+                options=[35, 40, 43, 46, 50],
+                index=3,
+                format_func=lambda value: f"{value}%",
+            )
+            take_profit_pct = st.selectbox(
+                "停利",
+                options=[10, 15, 20, 25, 30, 40],
+                index=1,
+                format_func=lambda value: f"{value}%",
+            )
+            initial_cash = st.number_input(
+                "回測初始資金",
+                min_value=100_000,
+                max_value=100_000_000,
+                value=200_000,
+                step=100_000,
+            )
 
-if refresh:
-    st.cache_data.clear()
-    st.success("行情快取已清除，請再按一次「開始 AI 分析」。")
-    st.stop()
+        st.markdown("##### 回測日期")
+        d1, d2 = st.columns(2)
+        with d1:
+            start_date = st.date_input(
+                "開始日期",
+                value=date.today() - timedelta(days=365 * 8),
+                max_value=date.today(),
+            )
+        with d2:
+            end_date = st.date_input(
+                "結束日期",
+                value=date.today(),
+                max_value=date.today(),
+            )
+
+    analyze = st.form_submit_button(
+        "🚀 開始 AI 分析",
+        type="primary",
+        use_container_width=True,
+    )
 
 if not analyze:
-    st.info("選好股票後按「開始 AI 分析」。第一次運算約需數十秒。")
-    st.caption("這是研究與決策輔助工具，不保證報酬，也不會自動替你下單。")
+    st.info("選好股票後，按一次「開始 AI 分析」即可。")
+    st.caption("滑動頁面不會改變參數；只有按下分析按鈕才會送出設定。")
     st.stop()
 
 if end_date <= start_date:
@@ -975,7 +1859,7 @@ if sell_threshold_pct >= buy_threshold_pct:
     st.stop()
 
 try:
-    with st.spinner("正在抓行情、訓練模型、回測戰況……"):
+    with st.spinner("正在抓取最新行情、訓練模型與回測……"):
         raw, source_note = download_data(ticker, start_date, end_date)
         realtime_quote = fetch_twse_realtime_quote(ticker)
 
@@ -1015,6 +1899,17 @@ try:
             sell_threshold=sell_threshold_pct / 100,
         )
         bt, trades, metrics = backtest(data, cfg)
+
+        global_rows = fetch_global_market_snapshot()
+        global_news = fetch_global_financial_news()
+        taiex_history = fetch_taiex_history()
+        taiex_quote = fetch_taiex_realtime()
+        market_forecast = build_market_forecast(
+            global_rows,
+            global_news,
+            taiex_history,
+            taiex_quote,
+        )
 
 except Exception as exc:
     st.error(f"分析失敗：{exc}")
@@ -1151,9 +2046,124 @@ st.caption(
     "AI達標機率以最新完整日K計算；盤中即時價只供觀看，不直接塞進日線模型。"
 )
 
-tabs = st.tabs(["今日判讀", "走勢圖", "策略回測", "交易紀錄"])
+entry_plan = build_tomorrow_entry_plan(
+    data,
+    realtime_quote,
+    probability,
+    score,
+    market_forecast,
+)
+
+tabs = st.tabs(
+    [
+        "明日作戰",
+        "今日判讀",
+        "國際雷達",
+        "走勢圖",
+        "策略回測",
+        "交易紀錄",
+    ]
+)
 
 with tabs[0]:
+    forecast = market_forecast
+    st.subheader("🔮 明日台股大盤情境")
+
+    st.markdown(
+        f"""
+        <div class="signal-card">
+          <div class="signal-title">
+            {forecast['icon']} 明日大盤：{forecast['direction']}
+          </div>
+          <div class="signal-note">
+            偏多機率 {forecast['probability']:.0%}｜
+            模型完整度 {forecast['confidence']}%
+          </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    f1, f2 = st.columns(2)
+    with f1:
+        st.metric(
+            "明日偏多機率",
+            f"{forecast['probability']:.0%}",
+        )
+    with f2:
+        st.metric(
+            "預估單日波動",
+            f"±{forecast['expected_swing']:.1%}",
+        )
+
+    now_taipei = datetime.now(ZoneInfo("Asia/Taipei"))
+    if now_taipei.time() < datetime.strptime("13:30", "%H:%M").time():
+        st.warning(
+            "目前仍在台股盤中，這是明日方向的暫估版；"
+            "今日收盤後重新分析，可信度會更高。"
+        )
+    else:
+        st.info(
+            "此結果仍會隨美股期貨、匯率與國際新聞變動，"
+            "明早開盤前可再分析一次。"
+        )
+
+    st.subheader("🎯 明日個股進場計畫")
+    st.markdown(
+        f"**作戰結論：{entry_plan['action']}**  \n"
+        f"{entry_plan['strategy']}"
+    )
+
+    plan_table = pd.DataFrame(
+        [
+            {
+                "項目": "拉回承接區",
+                "價位": (
+                    f"{entry_plan['pullback_low']:.2f}～"
+                    f"{entry_plan['pullback_high']:.2f}"
+                ),
+                "使用方式": "到區間後仍需看到止跌，不是碰到就閉眼買",
+            },
+            {
+                "項目": "強勢突破價",
+                "價位": f"{entry_plan['breakout']:.2f}",
+                "使用方式": "帶量站穩才算，瞬間刺穿不算",
+            },
+            {
+                "項目": "風險失效價",
+                "價位": f"{entry_plan['stop']:.2f}",
+                "使用方式": "跌破代表原本劇本失效",
+            },
+            {
+                "項目": "第一目標",
+                "價位": f"{entry_plan['target1']:.2f}",
+                "使用方式": "可先減碼或移動停損",
+            },
+            {
+                "項目": "第二目標",
+                "價位": f"{entry_plan['target2']:.2f}",
+                "使用方式": "強勢續抱目標，不保證一定到",
+            },
+        ]
+    )
+    st.dataframe(
+        plan_table,
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    st.caption(
+        f"以目前價 {entry_plan['current']:.2f}、ATR、近期高低點、"
+        f"均線與大盤情境估算；第一目標風險報酬比約 "
+        f"{entry_plan['reward_risk']:.2f}。"
+    )
+
+    st.error(
+        "這些是研究型情境價位，不是保證獲利的明牌。"
+        "跳空、重大新聞、法說與處置股會讓價位失效。"
+    )
+
+with tabs[1]:
     st.subheader("技術面拆解")
     for item in score_notes:
         st.write(f"• {item}")
@@ -1172,7 +2182,11 @@ with tabs[0]:
             ],
         }
     )
-    st.dataframe(indicator_table, hide_index=True, use_container_width=True)
+    st.dataframe(
+        indicator_table,
+        hide_index=True,
+        use_container_width=True,
+    )
 
     importance = pd.DataFrame(
         {
@@ -1180,17 +2194,87 @@ with tabs[0]:
             "重要度": model.feature_importances_,
         }
     ).sort_values("重要度", ascending=False).head(8)
+
     st.subheader("模型最在意的 8 個訊號")
     st.bar_chart(importance.set_index("特徵"))
 
-with tabs[1]:
+with tabs[2]:
+    st.subheader("🌍 國際市場風向")
+
+    factor_rows = []
+    for row in global_rows:
+        factor_rows.append(
+            {
+                "市場": row["name"],
+                "漲跌": (
+                    f"{row['change_pct']:+.2%}"
+                    if not pd.isna(row["change_pct"])
+                    else "無資料"
+                ),
+                "對台股": impact_text(row["contribution"]),
+                "資料": row["source"],
+            }
+        )
+
+    st.dataframe(
+        pd.DataFrame(factor_rows),
+        hide_index=True,
+        use_container_width=True,
+    )
+
+    st.subheader("最重要的推動因子")
+    for driver in market_forecast["drivers"]:
+        arrow = "＋" if driver["contribution"] >= 0 else "－"
+        st.write(
+            f"• {driver['name']}："
+            f"{driver['change_pct']:+.2%}，"
+            f"{arrow}{abs(driver['contribution']):.2f}"
+        )
+
+    st.subheader("📰 近24小時國際事件")
+    if not global_news:
+        st.info(
+            "新聞來源暫時沒有回傳資料；大盤模型仍會使用國際行情。"
+        )
+    else:
+        ranked_news = sorted(
+            global_news,
+            key=lambda item: (
+                abs(item["score"]),
+                item["published"],
+            ),
+            reverse=True,
+        )[:10]
+
+        for item in ranked_news:
+            icon = (
+                "🟢"
+                if item["impact"] == "偏利多"
+                else "🔴"
+                if item["impact"] == "偏利空"
+                else "⚪"
+            )
+            st.markdown(
+                f"{icon} **[{item['title']}]({item['url']})**"
+            )
+            st.caption(
+                f"{item['domain']}｜{item['impact']}｜"
+                f"{item['published'][:19]}"
+            )
+
+    st.caption(
+        "新聞分數由標題關鍵字自動判斷，可能誤判反諷、否定句與事件細節；"
+        "請把它當風險雷達，不是新聞編輯台。"
+    )
+
+with tabs[3]:
     st.plotly_chart(
         make_price_chart(data, ticker),
         use_container_width=True,
         config={"displayModeBar": False},
     )
 
-with tabs[2]:
+with tabs[4]:
     r1, r2 = st.columns(2)
     with r1:
         st.metric("策略總報酬", fmt_pct(metrics["總報酬"]))
@@ -1211,15 +2295,23 @@ with tabs[2]:
         "未計滑價、零股價差、股利與融資成本。"
     )
 
-with tabs[3]:
+with tabs[5]:
     if trades.empty:
         st.info("這段期間沒有觸發完整交易。")
     else:
         shown = trades.copy()
-        shown["報酬率"] = shown["報酬率"].map(lambda x: f"{x:.1%}")
-        st.dataframe(shown, hide_index=True, use_container_width=True)
+        shown["報酬率"] = shown["報酬率"].map(
+            lambda value: f"{value:.1%}"
+        )
+        st.dataframe(
+            shown,
+            hide_index=True,
+            use_container_width=True,
+        )
 
-        csv_bytes = trades.to_csv(index=False).encode("utf-8-sig")
+        csv_bytes = trades.to_csv(
+            index=False,
+        ).encode("utf-8-sig")
         st.download_button(
             "⬇️ 下載交易紀錄 CSV",
             data=csv_bytes,
@@ -1229,6 +2321,6 @@ with tabs[3]:
 
 st.divider()
 st.warning(
-    "AI 只是在歷史資料中找規律，不知道明天的突發新聞、法說內容與主力意圖。"
-    "請把它當雷達，不要當聖旨。"
+    "明日大盤與進場價位是機率和情境推估，仍可能被突發新聞、跳空與主力交易改寫。"
+    "請把它當作戰地圖，不要當保證書。"
 )
